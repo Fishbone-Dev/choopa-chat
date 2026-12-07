@@ -1,6 +1,12 @@
-# Choopa Chat
+<p align="center">
+  <img src="build/icon.png" alt="Choopa Chat logo" width="160">
+</p>
 
-Voice calls, screen sharing and messages for a small group of friends (up to 6 per call).
+<h1 align="center">Choopa Chat</h1>
+
+<p align="center">Voice calls, screen sharing and messages for a small group of friends.</p>
+
+Up to 6 people per call.
 Calls are peer-to-peer: audio and video go directly between PCs. One PC (the host) runs a small
 server that introduces people, rings them and stores messages.
 
