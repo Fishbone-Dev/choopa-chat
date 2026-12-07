@@ -10,6 +10,10 @@ Up to 6 people per call.
 Calls are peer-to-peer: audio and video go directly between PCs. One PC (the host) runs a small
 server that introduces people, rings them and stores messages.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Choopa Chat: friends list and a conversation" width="900">
+</p>
+
 ## Run / build
 Needs Node.js 20+ and npm. Run `make` to list everything; the usual ones:
 ```
