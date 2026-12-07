@@ -123,6 +123,8 @@ async function onNet(m, bin) {
     case 'history': case 'gm-history': return onHistory(m);
     case 'dm-del': case 'gm-del': return onDmDel(m);
     case 'react': return onReact(m);
+    case 'dm-edit': case 'gm-edit': return onDmEdit(m.m);
+    case 'typing': return onTyping(m);
     case 'unreact': return onUnreact(m);
     case 'up-done': case 'up-fail': case 'chunk': case 'get-fail': return Files.onMsg(m, bin);
     case 'update': return Updater.onOffer(m.u);
@@ -167,7 +169,7 @@ async function prepareMic() {
   if (S.micStream) return;
   if (!micBusy) micBusy = (async () => {
     S.micStream = await startMic();
-    if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = !S.muted && !S.deafened;
+    if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = micLive();
     audioCtx().resume();
   })().finally(() => { micBusy = null; });
   return micBusy;
@@ -642,14 +644,26 @@ function renderGroupRow() {
   const li = $('#group-row');
   const unread = S.unreadDm.get(GROUP) || 0;
   const on = friends().filter((u) => u.online).length;
-  li.className = 'friend group-row' + (S.view === 'dm' && S.dm === GROUP ? ' sel' : '');
+  li.className = 'friend group-row' + (S.view === 'dm' && S.dm === GROUP ? ' sel' : '') + (S.groupMuted ? ' muted' : '');
   li.classList.toggle('hidden', Net.status !== 'online' && !S.users.size);
   li.innerHTML = `<div class="av-wrap"><div class="avatar"></div></div>
     <div class="fmeta"><div class="fname">Group chat</div><div class="fstatus"></div></div>
     ${unread ? `<span class="unread">${unread > 99 ? '99+' : unread}</span>` : ''}`;
   groupAvatar(li.querySelector('.avatar'));
   li.querySelector('.fstatus').textContent = groupStatus(on);
+  const mute = document.createElement('button');
+  mute.className = 'fcall fmute';
+  mute.title = S.groupMuted ? 'Unmute the group chat' : 'Mute the group chat (no sounds or notifications)';
+  mute.innerHTML = S.groupMuted ? I.bellOff : I.bell;
+  mute.onclick = (e) => { e.stopPropagation(); setGroupMuted(!S.groupMuted); };
+  li.appendChild(mute);
   li.onclick = () => openConversation(GROUP);
+}
+function setGroupMuted(on) {
+  S.groupMuted = on;
+  store.set('groupMuted', on);
+  renderNav();
+  updateBadge();
 }
 const groupStatus = (on = friends().filter((u) => u.online).length) => `Everyone · ${on + (Net.online() ? 1 : 0)} online`;
 function groupAvatar(el) {
@@ -750,7 +764,7 @@ function notify(title, body, onClick) {
 }
 function updateBadge() {
   let n = 0;
-  for (const v of S.unreadDm.values()) n += v;
+  for (const [id, v] of S.unreadDm) if (!(id === GROUP && S.groupMuted)) n += v;
   api().setBadge(n);
 }
 
@@ -968,6 +982,7 @@ function wireSocial() {
   S.me.name = store.get('name', '');
   wireCall();
   wireChat();
+  wirePtt();
   wireSocial();
   api().setPrefs({ closeToTray: store.get('closeToTray', true) });
   if (!S.me.name) showSetup(); else start();

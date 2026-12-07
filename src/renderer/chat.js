@@ -180,6 +180,8 @@ function attachmentEl(file, { localUrl } = {}) {
       box.innerHTML = '';
       const v = document.createElement('video');
       v.controls = true; v.preload = 'metadata'; v.playsInline = true;
+      v.volume = store.get('videoVol', 1); v.muted = store.get('videoMuted', false); // as the last video was left
+      v.onvolumechange = () => { store.set('videoVol', v.volume); store.set('videoMuted', v.muted); };
       box.appendChild(v);
       load(box, (url) => { v.src = url; box.classList.add('ready'); });
     };
@@ -224,14 +226,21 @@ function msgEl(m, prev) {
   d.innerHTML = `<div class="meta"><b></b>${time}</div>`;
   d.querySelector('b').textContent = name;
   d.querySelector('b').style.color = colorFor(name);
+  if (m.reply) d.appendChild(replyQuoteEl(m.reply));
+  const bubble = document.createElement('div'); // text and attachment; the hover buttons sit on its corner
+  bubble.className = 'msg-bubble';
+  d.appendChild(bubble);
   if (m.text) {
     const body = document.createElement('div');
     body.className = 'body' + (Emoji.isJumbo(m.text) ? ' jumbo' : '');
     linkify(body, String(m.text).slice(0, 4000));
-    d.appendChild(body);
+    if (m.mentions && m.mentions.length) markMentions(body, m.mentions);
+    if (m.edited) body.insertAdjacentHTML('beforeend', ' <span class="edited">(edited)</span>');
+    bubble.appendChild(body);
   }
+  if (!mine && ((m.mentions && m.mentions.includes(S.me.id)) || (m.reply && m.reply.from === S.me.id && m.to === GROUP))) d.classList.add('mentioned');
   if (m.file) {
-    d.appendChild(attachmentEl(m.file, { localUrl: m.localUrl }));
+    bubble.appendChild(attachmentEl(m.file, { localUrl: m.localUrl }));
     if (m.pending) {
       const p = document.createElement('div');
       p.className = 'up-progress';
@@ -368,7 +377,7 @@ async function openDm(m) {
     const key = await dmKey(peer);
     const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv), additionalData: dmAad(m.from, m.to) }, key, unb64(m.ct));
     const body = JSON.parse(dec.decode(pt));
-    return { mid: m.mid, from: m.from, ts: m.ts, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file), reacts: await openReacts(m, key) };
+    return { mid: m.mid, from: m.from, ts: m.ts, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file), reply: validReply(body.reply), edited: !!m.edited, reacts: await openReacts(m, key) };
   } catch { return { mid: m.mid, from: m.from, ts: m.ts, text: '', broken: true }; }
 }
 
@@ -399,7 +408,7 @@ async function sealGroup(mid, body) {
   return { iv: b64(iv), ct: b64(ct), keys };
 }
 async function openGroupMsg(m) {
-  const base = { mid: m.mid, from: m.from, ts: Number.isFinite(m.ts) ? m.ts : Date.now(), text: '' };
+  const base = { mid: m.mid, from: m.from, to: GROUP, ts: Number.isFinite(m.ts) ? m.ts : Date.now(), text: '' };
   if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) return { ...base, mid: randHex(8), broken: true };
   try {
     const raw = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.k.iv), additionalData: gmKeyAad(m.mid, m.from, Me.id) }, await dmKey(m.from), unb64(m.k.k));
@@ -407,7 +416,8 @@ async function openGroupMsg(m) {
     const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv), additionalData: gmAad(m.mid, m.from) }, key, unb64(m.ct));
     const body = JSON.parse(dec.decode(pt));
     msgKeys.set(m.mid, key);
-    return { ...base, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file), reacts: await openReacts(m, key) };
+    const mentions = Array.isArray(body.mentions) ? body.mentions.filter(isId).slice(0, 64) : [];
+    return { ...base, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file), mentions, reply: validReply(body.reply), edited: !!m.edited, reacts: await openReacts(m, key) };
   } catch { return { ...base, broken: true }; }
 }
 
@@ -468,13 +478,29 @@ function refreshReacts(convId, m) {
 function drawReacts(el, convId, m) {
   el.querySelector('.reacts')?.remove();
   if (m.pending || m.broken || m.call || !m.mid) return;
-  if (!el.querySelector('.react-add')) {
+  if (!el.querySelector('.msg-tools')) {
+    const tools = document.createElement('div');
+    tools.className = 'msg-tools';
+    const reply = document.createElement('button');
+    reply.className = 'reply-btn';
+    reply.title = 'Reply';
+    reply.innerHTML = I.reply;
+    reply.onclick = (e) => { e.stopPropagation(); startReply(convId, m); };
     const add = document.createElement('button');
     add.className = 'react-add';
     add.title = 'Add reaction';
     add.innerHTML = I.smile;
     add.onclick = (e) => { e.stopPropagation(); Emoji.open(add, (ch) => toggleReact(convId, m, ch)); };
-    el.appendChild(add);
+    tools.append(reply, add);
+    if (m.from === Me.id && m.text && !m.file) {
+      const pen = document.createElement('button');
+      pen.className = 'edit-btn';
+      pen.title = 'Edit';
+      pen.innerHTML = I.pencil;
+      pen.onclick = (e) => { e.stopPropagation(); startEdit(convId, m); };
+      tools.prepend(pen);
+    }
+    (el.querySelector('.msg-bubble') || el).appendChild(tools);
   }
   if (!m.reacts || !m.reacts.length) return;
   const groups = new Map();
@@ -499,7 +525,11 @@ function openConversation(id) {
   S.dm = id;
   showView('dm');
   const c = conv(id);
+  c.newCount = S.unreadDm.get(id) || 0; // where the "New" line goes (counted back from the end)
+  if (editing && editing.conv !== id) cancelEdit();
   renderDm(true);
+  renderReplyBar();
+  renderTyping();
   if (!c.loaded && !c.loading) loadHistory(id);
   markRead(id);
   setTimeout(() => $('#dm-input').focus(), 0);
@@ -532,6 +562,7 @@ async function onHistory(msg) {
 }
 async function onDm(raw) {
   const peer = raw.to === GROUP ? GROUP : raw.from === Me.id ? raw.to : raw.from;
+  stopTyping(peer, raw.from);
   const m = await openDm(raw);
   const c = conv(peer);
   const i = c.msgs.findIndex((x) => x.mid === m.mid);
@@ -551,9 +582,13 @@ async function onDm(raw) {
       S.unreadDm.set(peer, (S.unreadDm.get(peer) || 0) + 1);
       renderNav();
       updateBadge();
+      const repliedTo = peer === GROUP && m.reply && m.reply.from === Me.id;
+      const mentioned = peer === GROUP && ((m.mentions || []).includes(Me.id) || repliedTo);
+      if (peer === GROUP && S.groupMuted && !mentioned) return; // counted, but quietly
       sound('msg');
       const what = m.text || (m.file ? attachmentLabel(m.file) : 'New message');
-      if (peer === GROUP) notify('Group chat', `${userName(m.from)}: ${what}`, () => openConversation(GROUP));
+      if (mentioned) notify(`${userName(m.from)} ${repliedTo ? 'replied to you' : 'mentioned you'}`, what, () => openConversation(GROUP));
+      else if (peer === GROUP) notify('Group chat', `${userName(m.from)}: ${what}`, () => openConversation(GROUP));
       else notify(userName(peer), what, () => openConversation(peer));
       api().attention({});
     }
@@ -614,7 +649,20 @@ function renderDm(scrollDown) {
   if (top.querySelector('.load-more')) top.querySelector('.load-more').onclick = () => loadHistory(id);
   box.appendChild(top);
   let prev = null;
-  for (const m of c.msgs) { appendDmEl(box, m, prev); prev = m; }
+  const firstNew = newLineMid(c);
+  for (const m of c.msgs) {
+    if (m.mid === firstNew) {
+      const line = document.createElement('div');
+      line.className = 'new-line';
+      line.innerHTML = '<span>New</span>';
+      box.appendChild(line);
+    }
+    appendDmEl(box, m, prev); prev = m;
+  }
+  if (firstNew && scrollDown) { // start at the first unread message rather than the very bottom
+    const line = box.querySelector('.new-line');
+    if (line && line.offsetTop > box.clientHeight / 2) { box.scrollTop = line.offsetTop - 80; scrollDown = false; }
+  }
   if (scrollDown) box.scrollTop = box.scrollHeight;
 }
 function appendDmEl(box, m, prev) {
@@ -671,30 +719,40 @@ function appendOrReplaceDm(m) {
 async function sendDmText(text) {
   const to = S.dm;
   if (!to || !Net.online()) return toast("You're offline right now.", true);
+  if (editing && editing.conv === to) return saveEdit(text);
+  typingSent.delete(to);
   const mid = randHex(8);
-  const m = { mid, from: Me.id, ts: Date.now(), text, pending: true };
+  const mentions = to === GROUP ? mentionsIn(text) : [];
+  const reply = takeReply(to);
+  const m = { mid, from: Me.id, ts: Date.now(), text, mentions, reply, pending: true };
   const c = conv(to);
   c.msgs.push(m);
   appendOrReplaceDm(m);
+  const body = { text };
+  if (mentions.length) body.mentions = mentions;
+  if (reply) body.reply = reply;
   try {
-    if (to === GROUP) Net.send({ t: 'gm', mid, ...(await sealGroup(mid, { text })) });
-    else Net.send({ t: 'dm', to, mid, ...(await sealDm(to, { text })) });
+    if (to === GROUP) Net.send({ t: 'gm', mid, ...(await sealGroup(mid, body)) });
+    else Net.send({ t: 'dm', to, mid, ...(await sealDm(to, body)) });
   } catch (e) { toast("Couldn't send that message.", true); }
 }
 async function sendDmFiles(files) {
   const to = S.dm;
   if (!to || !Net.online()) return toast("You're offline right now.", true);
+  let reply = takeReply(to); // goes with the first file
   for (const f of files) {
     const mid = randHex(8);
-    const m = { mid, from: Me.id, ts: Date.now(), text: '', file: { name: f.name, mime: f.type || 'application/octet-stream', size: f.size }, localUrl: URL.createObjectURL(f), pending: true, progress: 0 };
+    const m = { mid, from: Me.id, ts: Date.now(), text: '', file: { name: f.name, mime: f.type || 'application/octet-stream', size: f.size }, localUrl: URL.createObjectURL(f), reply, pending: true, progress: 0 };
+    const extra = reply ? { reply } : {};
+    reply = null;
     const c = conv(to);
     c.msgs.push(m);
     if (S.dm === to) appendOrReplaceDm(m);
     try {
       const file = await Files.upload(f, (p) => { const bar = $(`#dm-messages .msg[data-mid="${mid}"] .up-progress i`); if (bar) bar.style.width = Math.round(p * 100) + '%'; });
       m.file = file;
-      if (to === GROUP) Net.send({ t: 'gm', mid, fid: file.fid, ...(await sealGroup(mid, { text: '', file })) });
-      else Net.send({ t: 'dm', to, mid, fid: file.fid, ...(await sealDm(to, { text: '', file })) });
+      if (to === GROUP) Net.send({ t: 'gm', mid, fid: file.fid, ...(await sealGroup(mid, { text: '', file, ...extra })) });
+      else Net.send({ t: 'dm', to, mid, fid: file.fid, ...(await sealDm(to, { text: '', file, ...extra })) });
     } catch (e) {
       c.msgs.splice(c.msgs.indexOf(m), 1);
       $(`#dm-messages .msg[data-mid="${mid}"]`)?.remove();
@@ -705,6 +763,262 @@ async function sendDmFiles(files) {
 
 // ---------------------------------------------------------------- composers
 // A message box: Enter sends, Shift+Enter adds a line, paste or drop files to send them.
+// ---------------------------------------------------------------- replies
+// A reply carries a short quote of the original inside the (encrypted) message,
+// so it shows even when the original isn't loaded or was deleted.
+let replying = null; // { conv, reply: { mid, from, text } }
+const quoteOf = (m) => (m.text ? m.text.replace(/\s+/g, ' ').slice(0, 140) : m.file ? attachmentLabel(m.file) : '');
+function validReply(r) {
+  if (!r || typeof r !== 'object' || typeof r.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(r.mid) || !isId(r.from)) return null;
+  return { mid: r.mid, from: r.from, text: typeof r.text === 'string' ? r.text.slice(0, 140) : '' };
+}
+function startReply(convId, m) {
+  if (!m.mid || m.pending || m.broken || m.call) return;
+  if (editing) cancelEdit();
+  replying = { conv: convId, reply: { mid: m.mid, from: m.from === 'me' ? Me.id : m.from, text: quoteOf(m) } };
+  renderReplyBar();
+  $('#dm-input').focus();
+}
+function cancelReply() { replying = null; renderReplyBar(); }
+function takeReply(convId) {
+  const r = replying && replying.conv === convId ? replying.reply : null;
+  cancelReply();
+  return r;
+}
+function renderReplyBar() {
+  const bar = $('#dm-reply');
+  if (editing && S.view === 'dm' && editing.conv === S.dm) {
+    bar.classList.remove('hidden');
+    bar.innerHTML = `<span class="rb-icon">${I.pencil}</span><span class="rb-text"><b>Editing message</b> · Enter to save, Esc to cancel</span><button type="button" class="rb-x" title="Cancel (Esc)">${I.cross}</button>`;
+    bar.querySelector('.rb-x').onclick = cancelEdit;
+    return;
+  }
+  const r = replying && S.view === 'dm' && replying.conv === S.dm ? replying.reply : null;
+  bar.classList.toggle('hidden', !r);
+  if (!r) return;
+  bar.innerHTML = `<span class="rb-icon">${I.reply}</span><span class="rb-text">Replying to <b></b><span class="rb-quote"></span></span><button type="button" class="rb-x" title="Cancel reply (Esc)">${I.cross}</button>`;
+  bar.querySelector('b').textContent = r.from === Me.id ? 'yourself' : userName(r.from);
+  bar.querySelector('.rb-quote').textContent = r.text ? ': ' + r.text : '';
+  bar.querySelector('.rb-x').onclick = cancelReply;
+}
+// The quote above a reply; clicking it jumps to the original if it's loaded
+function replyQuoteEl(r) {
+  const q = document.createElement('div');
+  q.className = 'reply-quote';
+  q.innerHTML = `<span class="rq-icon">${I.reply}</span><b></b><span class="rq-text"></span>`;
+  const name = r.from === S.me.id ? S.me.name : userName(r.from);
+  q.querySelector('b').textContent = name;
+  q.querySelector('b').style.color = colorFor(name);
+  q.querySelector('.rq-text').textContent = r.text || 'a message';
+  q.onclick = () => {
+    const orig = document.querySelector(`#dm-messages .msg[data-mid="${r.mid}"]`);
+    if (!orig) return toast("That message isn't loaded (or was deleted).");
+    orig.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    orig.classList.remove('flash'); void orig.offsetWidth; orig.classList.add('flash');
+  };
+  return q;
+}
+
+// ---------------------------------------------------------------- editing
+// Your own text messages. The new text is encrypted with the same key as the
+// original (so its reactions still open) and replaces it for everyone.
+let editing = null; // { conv, m }
+function startEdit(convId, m) {
+  if (m.from !== Me.id || !m.text || m.file || m.pending || !m.mid) return;
+  if (replying) cancelReply();
+  editing = { conv: convId, m };
+  const input = $('#dm-input');
+  input.value = m.text;
+  input.dispatchEvent(new Event('input'));
+  renderReplyBar();
+  input.focus();
+  input.selectionStart = input.selectionEnd = input.value.length;
+}
+function cancelEdit() {
+  if (!editing) return;
+  editing = null;
+  const input = $('#dm-input');
+  input.value = '';
+  input.dispatchEvent(new Event('input'));
+  renderReplyBar();
+}
+async function saveEdit(text) {
+  const { conv: to, m } = editing;
+  cancelEdit();
+  if (text === m.text) return;
+  try {
+    const body = { text };
+    const mentions = to === GROUP ? mentionsIn(text) : [];
+    if (mentions.length) body.mentions = mentions;
+    if (m.reply) body.reply = m.reply;
+    if (to === GROUP) {
+      const key = msgKeys.get(m.mid);
+      if (!key) throw new Error('no key');
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: gmAad(m.mid, Me.id) }, key, enc.encode(JSON.stringify(body)));
+      Net.send({ t: 'gm-edit', mid: m.mid, iv: b64(iv), ct: b64(ct) });
+    } else Net.send({ t: 'dm-edit', with: to, mid: m.mid, ...(await sealDm(to, body)) });
+  } catch { toast("Couldn't save that edit.", true); }
+}
+async function onDmEdit(raw) {
+  const id = raw.to === GROUP ? GROUP : raw.from === Me.id ? raw.to : raw.from;
+  const c = conv(id);
+  const i = c.msgs.findIndex((x) => x.mid === raw.mid);
+  if (i < 0) return;
+  const m = await openDm(raw);
+  if (m.broken) return;
+  m.localUrl = c.msgs[i].localUrl;
+  c.msgs[i] = m;
+  if (S.view !== 'dm' || S.dm !== id) return;
+  const box = $('#dm-messages'), top = box.scrollTop, atBottom = scrolledToBottom(box);
+  appendOrReplaceDm(m);
+  box.scrollTop = atBottom ? box.scrollHeight : top; // an edit up the page shouldn't jump to the bottom
+}
+
+// ---------------------------------------------------------------- "… is typing"
+const typingSent = new Map(); // conv -> when we last said so
+const typingNow = new Map();  // conv -> Map(person -> until)
+let typingTimer = null;
+function sendTyping(convId) {
+  if (!convId || !Net.online()) return;
+  const now = Date.now();
+  if (now - (typingSent.get(convId) || 0) < 3000) return;
+  typingSent.set(convId, now);
+  Net.send({ t: 'typing', conv: convId });
+}
+function onTyping(msg) {
+  if (!msg.from || msg.from === Me.id) return;
+  if (!typingNow.has(msg.conv)) typingNow.set(msg.conv, new Map());
+  typingNow.get(msg.conv).set(msg.from, Date.now() + 5000);
+  renderTyping();
+}
+function stopTyping(convId, from) {
+  const t = typingNow.get(convId);
+  if (t && t.delete(from)) renderTyping();
+}
+function renderTyping() {
+  const el = $('#dm-typing');
+  const t = S.view === 'dm' && typingNow.get(S.dm);
+  const now = Date.now();
+  if (t) for (const [id, until] of t) if (until < now) t.delete(id);
+  const names = t ? [...t.keys()].map(userName) : [];
+  el.textContent = !names.length ? '' : names.length === 1 ? `${names[0]} is typing…` : names.length === 2 ? `${names[0]} and ${names[1]} are typing…` : 'Several people are typing…';
+  el.classList.toggle('on', names.length > 0);
+  clearTimeout(typingTimer);
+  if ([...typingNow.values()].some((m) => m.size)) typingTimer = setTimeout(renderTyping, 1000);
+}
+
+// ---------------------------------------------------------------- "New" line
+// Counted back from the end: the n-th last message from someone else is the first unread
+function newLineMid(c) {
+  let n = c.newCount || 0;
+  if (!n) return null;
+  for (let i = c.msgs.length - 1; i >= 0; i--) {
+    const m = c.msgs[i];
+    if (m.from === Me.id || m.pending) continue;
+    if (--n === 0) return i > 0 || !c.more ? m.mid : null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- @mentions (group chat)
+// Who's tagged travels inside the encrypted message; a mention reaches people
+// even when they've muted the group chat.
+const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const mentionRe = (name) => new RegExp(`(^|[\\s(])@${reEscape(name)}(?=$|[\\s.,!?:;)'"])`, 'i');
+function mentionsIn(text) {
+  return [...S.users.values()].filter((u) => u.id !== Me.id && mentionRe(u.name).test(text)).map((u) => u.id);
+}
+// Turns "@Name" into a highlighted tag, in the text parts of a message body (not links)
+function markMentions(body, ids) {
+  const names = ids.map((id) => (id === S.me.id ? S.me.name : userName(id))).filter(Boolean)
+    .sort((a, b) => b.length - a.length).map(reEscape);
+  if (!names.length) return;
+  const re = new RegExp(`@(?:${names.join('|')})(?=$|[\\s.,!?:;)'"])`, 'gi');
+  for (const node of [...body.childNodes]) {
+    if (node.nodeType !== Node.TEXT_NODE) continue;
+    const text = node.textContent;
+    let last = 0, hit;
+    const frag = document.createDocumentFragment();
+    re.lastIndex = 0;
+    while ((hit = re.exec(text))) {
+      if (hit.index > 0 && !/[\s(]/.test(text[hit.index - 1])) continue;
+      frag.append(text.slice(last, hit.index));
+      const tag = document.createElement('span');
+      tag.className = 'mention';
+      tag.textContent = hit[0];
+      frag.append(tag);
+      last = hit.index + hit[0].length;
+    }
+    if (!last) continue;
+    frag.append(text.slice(last));
+    node.replaceWith(frag);
+  }
+}
+// The list that pops up while typing "@na…" in the group chat
+const MentionPick = {
+  pop: null, list: [], sel: 0, at: -1, input: null,
+  update(input) {
+    this.input = input;
+    const pos = input.selectionStart, before = input.value.slice(0, pos);
+    const hit = S.dm === GROUP && before.match(/(^|[\s(])@([^\s@]{0,32})$/);
+    if (!hit) return this.close();
+    const q = hit[2].toLowerCase();
+    this.at = pos - hit[2].length - 1;
+    this.list = friends().filter((u) => u.name.toLowerCase().includes(q))
+      .sort((a, b) => (b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)) || a.name.localeCompare(b.name)).slice(0, 8);
+    if (!this.list.length) return this.close();
+    this.sel = Math.min(this.sel, this.list.length - 1);
+    this.draw();
+  },
+  draw() {
+    if (!this.pop) {
+      this.pop = document.createElement('div');
+      this.pop.id = 'mention-pop';
+      this.pop.addEventListener('mousedown', (e) => e.preventDefault()); // keep the text box focused
+      document.body.appendChild(this.pop);
+    }
+    this.pop.innerHTML = '';
+    this.list.forEach((u, i) => {
+      const row = document.createElement('div');
+      row.className = 'mp-row' + (i === this.sel ? ' sel' : '');
+      row.innerHTML = '<div class="avatar"></div><span class="mp-name"></span>';
+      fillAvatar(row.querySelector('.avatar'), u.name, u.avatar);
+      row.querySelector('.mp-name').textContent = u.name;
+      row.onclick = () => this.pick(u);
+      row.onmouseenter = () => { this.sel = i; this.pop.querySelectorAll('.mp-row').forEach((r, j) => r.classList.toggle('sel', j === i)); };
+      this.pop.appendChild(row);
+    });
+    const r = this.input.closest('form').getBoundingClientRect();
+    this.pop.style.left = r.left + 'px';
+    this.pop.style.bottom = (innerHeight - r.top + 6) + 'px';
+    this.pop.classList.remove('hidden');
+  },
+  pick(u) {
+    const input = this.input, pos = input.selectionStart;
+    const ins = '@' + u.name + ' ';
+    input.value = input.value.slice(0, this.at) + ins + input.value.slice(pos);
+    input.selectionStart = input.selectionEnd = this.at + ins.length;
+    this.close();
+    input.focus();
+    input.dispatchEvent(new Event('input'));
+  },
+  close() { this.list = []; this.sel = 0; if (this.pop) this.pop.classList.add('hidden'); },
+  get open() { return !!this.list.length; },
+  // Runs before the composer's own keys, so Enter picks a name instead of sending
+  key(e) {
+    if (!this.open) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      this.sel = (this.sel + (e.key === 'ArrowDown' ? 1 : -1) + this.list.length) % this.list.length;
+      this.draw();
+    } else if (e.key === 'Enter' || e.key === 'Tab') this.pick(this.list[this.sel]);
+    else if (e.key === 'Escape') this.close();
+    else return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },
+};
+
 function wireComposer(form, input, { onText, onFiles, dropZone }) {
   const grow = () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 160) + 'px'; };
   input.addEventListener('input', grow);
@@ -749,7 +1063,21 @@ function wireChat() {
   document.addEventListener('dragover', (e) => e.preventDefault());
   document.addEventListener('drop', (e) => e.preventDefault());
   wireComposer($('#chat-form'), $('#chat-input'), { onText: sendCallText, onFiles: sendCallFiles, dropZone: $('#chat') });
-  wireComposer($('#dm-form'), $('#dm-input'), { onText: sendDmText, onFiles: sendDmFiles, dropZone: $('#pane-dm') });
+  const dmInput = $('#dm-input');
+  dmInput.addEventListener('keydown', (e) => MentionPick.key(e), true);
+  dmInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && editing) { cancelEdit(); e.preventDefault(); }
+    else if (e.key === 'Escape' && replying) { cancelReply(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp' && !dmInput.value && !editing && S.dm) {
+      const last = [...conv(S.dm).msgs].reverse().find((m) => m.from === Me.id && m.text && !m.file && !m.pending);
+      if (last) { e.preventDefault(); startEdit(S.dm, last); }
+    }
+  });
+  dmInput.addEventListener('input', () => { if (dmInput.value.trim() && !editing) sendTyping(S.dm); });
+  dmInput.addEventListener('input', () => MentionPick.update(dmInput));
+  dmInput.addEventListener('click', () => MentionPick.update(dmInput));
+  dmInput.addEventListener('blur', () => setTimeout(() => MentionPick.close(), 150));
+  wireComposer($('#dm-form'), dmInput, { onText: sendDmText, onFiles: sendDmFiles, dropZone: $('#pane-dm') });
   $('#dm-messages').addEventListener('scroll', (e) => {
     const c = S.dm && conv(S.dm);
     if (c && c.more && !c.loading && e.target.scrollTop < 60) loadHistory(S.dm);
@@ -810,6 +1138,8 @@ function wireContextMenu() {
       if (m.text && !String(getSelection()).trim()) { sep(); add('Copy text', { copyText: m.text }); }
       if (bubble.closest('#dm-messages') && !m.pending && m.mid) {
         sep();
+        add('Reply', () => startReply(S.dm, m));
+        if (m.from === Me.id && m.text && !m.file) add('Edit message', () => startEdit(S.dm, m));
         add('Add reaction', () => Emoji.open(bubble.querySelector('.react-add') || bubble, (ch) => toggleReact(S.dm, m, ch)));
       }
       const mine = bubble.dataset.from === S.me.id;

@@ -51,12 +51,16 @@ const I = {
   vol: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>',
   phone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>',
   phoneMissed: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2M16 3l5 5M21 3l-5 5"/></svg>',
+  pencil: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>',
+  reply: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
   cross: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   phoneAdd: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2M18 2v6M15 5h6"/></svg>',
   join: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>',
   msg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5 12.5 20a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg>',
   people: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.3-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.9c1.7.8 2.7 2.5 3 5.1"/></svg>',
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>',
+  bellOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 5.5A6 6 0 0 1 18 11v4M6 11v5l-1.5 2H18"/><path d="M10 20.5a2 2 0 0 0 4 0M3 3l18 18"/></svg>',
   smile: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
@@ -88,6 +92,7 @@ const S = {
   dm: null,           // id of the open conversation
   unreadDm: new Map(),
   knock: null,       // call we're asking to join
+  groupMuted: store.get('groupMuted', false), // group chat: no sound or notification
   missed: new Map(),   // person id -> { n, ts }: missed calls not yet seen
   admin: { requests: [], members: [] },
   peers: new Map(),
@@ -111,7 +116,10 @@ const S = {
     floor: store.get('floor', -100),
     agc: store.get('agc', true),
     sounds: store.get('sounds', true),
+    ptt: store.get('ptt', false),             // push to talk instead of voice activity
+    pttKey: store.get('pttKey', null),         // { code, label }: a KeyboardEvent.code or Mouse3/4/5
   },
+  pttHeld: false,
 };
 
 // ---------------------------------------------------------------- bytes
@@ -519,14 +527,14 @@ async function switchMic() {
   if (!stream) return;
   if (!S.micStream) {
     S.micStream = stream;
-    for (const t of stream.getAudioTracks()) { t.enabled = !S.muted && !S.deafened; for (const p of S.peers.values()) if (p.tracksAdded) p.pc.addTrack(t, stream); }
+    for (const t of stream.getAudioTracks()) { t.enabled = micLive(); for (const p of S.peers.values()) if (p.tracksAdded) p.pc.addTrack(t, stream); }
     sendState();
   }
 }
 
 // Called ~20×/s by the gate: drives the speaking ring and the settings meter
 function onMicLevel() {
-  const active = Mic.open && !S.muted && !S.deafened && !!S.micStream;
+  const active = Mic.open && micLive() && !!S.micStream;
   if (active !== S.meSpeaking) { S.meSpeaking = active; markSpeaking('me', active); }
   const m = $('#mic-meter');
   if (m && !$('#settings').classList.contains('hidden')) {
@@ -545,11 +553,56 @@ function setDeafened(d) {
   else { S.deafened = false; S.muted = S.wasMutedBeforeDeafen; }
   updateMicTrack();
 }
+// Whether the mic is being sent right now
+const micLive = () => !S.muted && !S.deafened && (!S.settings.ptt || S.pttHeld);
 function updateMicTrack() {
-  if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = !S.muted && !S.deafened;
+  if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = micLive();
   for (const p of S.peers.values()) p.applyAudio();
   sendState();
   render();
+}
+
+// ---------------------------------------------------------------- push to talk
+// While on, the mic only sends while the chosen key or mouse button is held (keys
+// are seen while Choopa Chat is the focused window). Holding it isn't "unmuting":
+// the others don't see a mute change, only the speaking ring.
+const PTT_TAIL = 200; // keeps the end of the last word
+let pttTimer = null;
+function setPttHeld(on) {
+  clearTimeout(pttTimer);
+  if (!on && S.pttHeld) { pttTimer = setTimeout(() => { S.pttHeld = false; applyPtt(); }, PTT_TAIL); return; }
+  if (on && !S.pttHeld) { S.pttHeld = true; applyPtt(); }
+}
+function applyPtt() {
+  if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = micLive();
+  onMicLevel();
+}
+const mouseCode = (b) => ({ 1: 'Mouse3', 3: 'Mouse4', 4: 'Mouse5' })[b];
+function keyLabel(e) {
+  if (e.code.startsWith('Key')) return e.code.slice(3);
+  if (e.code.startsWith('Digit')) return e.code.slice(5);
+  return ({ Backquote: '`', Space: 'Space', CapsLock: 'Caps Lock', ControlLeft: 'Left Ctrl', ControlRight: 'Right Ctrl', AltLeft: 'Left Alt', AltRight: 'Right Alt',
+    ShiftLeft: 'Left Shift', ShiftRight: 'Right Shift', Mouse3: 'Middle mouse', Mouse4: 'Mouse 4', Mouse5: 'Mouse 5' })[e.code] || e.code;
+}
+let pttCapture = null; // set while the settings button waits for a key
+function wirePtt() {
+  const isKey = (code) => S.settings.ptt && S.settings.pttKey && S.settings.pttKey.code === code;
+  const down = (code, e) => {
+    if (pttCapture) { e.preventDefault(); e.stopPropagation(); return pttCapture(code === 'Escape' ? null : { code, label: keyLabel({ code }) }); }
+    if (isKey(code)) setPttHeld(true);
+  };
+  const up = (code) => { if (isKey(code)) setPttHeld(false); };
+  window.addEventListener('keydown', (e) => { if (!e.repeat) down(e.code, e); }, true);
+  window.addEventListener('keyup', (e) => up(e.code), true);
+  window.addEventListener('mousedown', (e) => { const c = mouseCode(e.button); if (c) down(c, e); }, true);
+  window.addEventListener('mouseup', (e) => { const c = mouseCode(e.button); if (c) up(c); }, true);
+  window.addEventListener('blur', () => { if (S.pttHeld) setPttHeld(false); }); // a release we'll never see
+}
+function renderPttSettings() {
+  $$('#set-ptt .tab').forEach((b) => b.classList.toggle('active', (b.dataset.ptt === '1') === !!S.settings.ptt));
+  $('#ptt-row').classList.toggle('hidden', !S.settings.ptt);
+  $('#ptt-key').textContent = pttCapture ? 'Press a key or mouse button…' : S.settings.pttKey ? S.settings.pttKey.label : 'Choose a key';
+  $('#ptt-key').classList.toggle('listening', !!pttCapture);
 }
 
 // ---------------------------------------------------------------- screen share
@@ -1231,6 +1284,20 @@ function wireCall() {
   // settings: devices and voice
   $('#set-mic').onchange = async (e) => { S.settings.micId = e.target.value; store.set('micId', S.settings.micId); if (S.call) await switchMic(); };
   $('#set-out').onchange = async (e) => { S.settings.outId = e.target.value; store.set('outId', S.settings.outId); await applyAllSinks(); };
+  $$('#set-ptt .tab').forEach((b) => b.onclick = () => {
+    S.settings.ptt = b.dataset.ptt === '1'; store.set('ptt', S.settings.ptt);
+    S.pttHeld = false; applyPtt(); renderPttSettings();
+    if (S.settings.ptt && !S.settings.pttKey) $('#ptt-key').click();
+  });
+  $('#ptt-key').onclick = () => {
+    pttCapture = (k) => {
+      pttCapture = null;
+      if (k) { S.settings.pttKey = k; store.set('pttKey', k); }
+      renderPttSettings();
+    };
+    renderPttSettings();
+  };
+  renderPttSettings();
   $$('#set-ns .tab').forEach((b) => {
     b.classList.toggle('active', b.dataset.ns === S.settings.ns);
     b.onclick = async () => {

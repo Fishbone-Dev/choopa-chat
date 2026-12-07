@@ -603,6 +603,34 @@ function startServer({ port = 47800, dir, ownerPub }) {
           break;
         }
         case 'gm': groupMsg(s, m); break;
+        case 'dm-edit': case 'gm-edit': { // people can edit their own messages (re-encrypted by them)
+          if (typeof m.mid !== 'string' || typeof m.ct !== 'string' || m.ct.length > MAX_DM_CT || typeof m.iv !== 'string' || m.iv.length > 32) return;
+          if (m.t === 'gm-edit') {
+            const x = db.group.find((g) => g.mid === m.mid && g.from === s.id);
+            if (!x) return;
+            Object.assign(x, { iv: m.iv, ct: m.ct, edited: Date.now() });
+            db.saveGroup();
+            for (const id of Object.keys(x.keys)) sendTo(id, { t: 'gm-edit', m: forMember(x, id) });
+          } else {
+            if (!approvedMember(m.with) || m.with === s.id) return;
+            const k = convKey(s.id, m.with);
+            const x = (db.convs.get(k) || []).find((d) => d.mid === m.mid && d.from === s.id && !d.call);
+            if (!x) return;
+            Object.assign(x, { iv: m.iv, ct: m.ct, edited: Date.now() });
+            db.saveConv(k);
+            send(s, { t: 'dm-edit', m: x });
+            sendTo(m.with, { t: 'dm-edit', m: x });
+          }
+          break;
+        }
+        case 'typing': { // "Alex is typing…", passed on, never stored
+          const now = Date.now();
+          if (now - (s.typingAt || 0) < 1000) return;
+          s.typingAt = now;
+          if (m.conv === 'group') { for (const o of online()) if (o !== s) send(o, { t: 'typing', conv: 'group', from: s.id }); }
+          else if (approvedMember(m.conv) && m.conv !== s.id) sendTo(m.conv, { t: 'typing', conv: s.id, from: s.id });
+          break;
+        }
         case 'react': case 'unreact': react(s, m); break;
         case 'gm-del': { // people can delete their own group messages
           if (typeof m.mid !== 'string') return;

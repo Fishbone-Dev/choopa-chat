@@ -14,6 +14,36 @@ server that introduces people, rings them and stores messages.
   <img src="docs/screenshot.png" alt="Choopa Chat: friends list and a conversation" width="900">
 </p>
 
+## Install
+Downloads are on the **[latest release](https://github.com/Fishbone-Dev/choopa-chat/releases/latest)**
+(older versions: [all releases](https://github.com/Fishbone-Dev/choopa-chat/releases)).
+
+**Windows**
+1. Download `ChoopaChat-x.y.z-Windows-installer.exe` from the
+   [latest release](https://github.com/Fishbone-Dev/choopa-chat/releases/latest).
+2. Run it. Windows may say "Windows protected your PC" because the app isn't signed: click
+   **More info → Run anyway**.
+3. Choopa Chat opens when it's installed and is in the Start menu from then on.
+
+Rather not install? `ChoopaChat-x.y.z-Windows-portable.exe` runs as it is, but doesn't update itself.
+
+**Linux**
+1. Download `ChoopaChat-x.y.z-x86_64.AppImage` from the
+   [latest release](https://github.com/Fishbone-Dev/choopa-chat/releases/latest).
+2. Install FUSE 2 if you don't have it: `sudo apt install libfuse2` (Debian, older Ubuntu),
+   `sudo apt install libfuse2t64` (Ubuntu 24.04+), `sudo dnf install fuse-libs` (Fedora),
+   `sudo pacman -S fuse2` (Arch).
+3. Make it executable and run it:
+   ```
+   chmod +x ChoopaChat-*-x86_64.AppImage
+   ./ChoopaChat-*-x86_64.AppImage
+   ```
+   Or right-click it in your file manager → Properties → allow running as a program, then
+   double-click it.
+
+On first start, type your name, pick **Join a server** and enter the host's address (see
+[Setting up](#setting-up-once)).
+
 ## Run / build
 Needs Node.js 20+ and npm. Run `make` to list everything; the usual ones:
 ```
@@ -44,7 +74,9 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
 - **Friends list** (left): who's online, offline or in a call. Click someone to message them; the
   phone button calls them, invites them into your call, or asks to join the call they're in.
 - **Group chat** (top of the list): one conversation with everyone. People who join the group
-  later only see messages sent after they arrive.
+  later only see messages sent after they arrive. The bell on its row mutes it: no sounds or
+  notifications, just a grey unread count. Type **@** to tag someone (pick from the list); a tag
+  always notifies them, even if they've muted the group chat.
 - **Calls:** the other person's app rings (even from the tray). Decline or let it ring out and the
   caller is told. To join a call that's going on, you ask: anyone in it can let you in or decline
   (6 people max). Being called or invited lets you straight in.
@@ -54,6 +86,13 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
   files in. 😀 opens the emoji picker (shift-click picks several).
 - **Reactions:** point at a message and press the smiley, or right-click → Add reaction. Click a
   reaction under a message to add or take back yours; point at it to see who reacted.
+- **Replies:** point at a message and press the arrow, or right-click → Reply (Esc cancels). The
+  reply shows a quote of the original; click it to jump there. In the group chat, a reply to you
+  notifies you like a tag does.
+- **Editing:** the pencil on your own message, right-click → Edit message, or ↑ in an empty message
+  box for your last one. Enter saves, Esc cancels; others see "(edited)".
+- **Typing:** "Alex is typing…" shows above the message box. Opening a conversation with unread
+  messages shows a red **New** line above the first one.
 - **Right-click** for copy / paste, copying or saving pictures, and deleting your own messages
   (deleted for both people, along with any attached file).
 - **Hide the side panels** with the button at their top corner; point at that edge of the window
@@ -89,7 +128,8 @@ Each person in the call list has their own volume slider (0–200%; the amber pa
 
 ## Mic settings (⚙)
 - **Noise suppression:** Off · Standard (Chromium's built-in filter) · Strong (RNNoise AI) · Max (GTCRN AI, more CPU)
-- **Input floor:** a noise gate. Sound quieter than the line isn't sent. The meter turns green when your voice gets through. Drag it all the way left to turn it off.
+- **Input floor:** a noise gate. All the way left is **Auto**: your mic only sends while you talk, and steady background noise and low hum (fans, pumps) are left out. Or drag it: sound quieter than the line isn't sent. The meter turns green when your voice gets through.
+- **Input mode:** Voice activity, or **Push to talk**: pick a key or mouse button (mouse 4/5 work well) and hold it to talk. It only works while Choopa Chat is the focused window.
 - **Automatic gain:** evens out your volume. Turn it off if the input floor keeps flickering.
 
 ## Shortcuts
