@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2e2f2b"/>
+      <stop offset=".55" stop-color="#1c1d1a"/>
+      <stop offset="1" stop-color="#121311"/>
+    </linearGradient>
+    <radialGradient id="shine" cx=".3" cy=".08" r=".9">
+      <stop offset="0" stop-color="#fff" stop-opacity=".26"/>
+      <stop offset=".6" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9df0bf"/>
+      <stop offset="1" stop-color="#4fc98c"/>
+    </linearGradient>
+    <linearGradient id="spine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7af0dc"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="ear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff9ad0"/>
+      <stop offset="1" stop-color="#ffb8dc"/>
+    </linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#000000" flood-opacity=".38"/>
+    </filter>
+  </defs>
+
+  <!-- tile -->
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#bg)"/>
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#shine)"/>
+  <rect x="49.5" y="49.5" width="925" height="925" rx="218.5" fill="none" stroke="#fff" stroke-opacity=".18" stroke-width="3"/>
+
+  <g filter="url(#sh)">
+    <!-- back spines (behind head) -->
+    <path d="M412 318 L446 196 L492 300 Z" fill="url(#spine)" stroke="url(#spine)" stroke-width="22" stroke-linejoin="round"/>
+    <path d="M478 296 L516 158 L560 294 Z" fill="url(#spine)" stroke="url(#spine)" stroke-width="22" stroke-linejoin="round"/>
+    <path d="M548 300 L590 194 L620 320 Z" fill="url(#spine)" stroke="url(#spine)" stroke-width="22" stroke-linejoin="round"/>
+
+    <!-- ears -->
+    <path d="M300 430 L170 250 L360 352 Z" fill="url(#skin)" stroke="#55cf93" stroke-width="40" stroke-linejoin="round"/>
+    <path d="M296 404 L214 294 L338 362 Z" fill="url(#ear)" stroke="url(#ear)" stroke-width="16" stroke-linejoin="round"/>
+    <path d="M724 430 L854 250 L664 352 Z" fill="url(#skin)" stroke="#55cf93" stroke-width="40" stroke-linejoin="round"/>
+    <path d="M728 404 L810 294 L686 362 Z" fill="url(#ear)" stroke="url(#ear)" stroke-width="16" stroke-linejoin="round"/>
+
+    <!-- head -->
+    <path d="M512 292
+             C 700 292 790 400 790 560
+             C 790 720 676 800 512 800
+             C 348 800 234 720 234 560
+             C 234 400 324 292 512 292 Z" fill="url(#skin)"/>
+    <!-- soft belly/muzzle patch -->
+    <ellipse cx="512" cy="690" rx="150" ry="88" fill="#c9f8dc" opacity=".75"/>
+
+    <!-- eyes -->
+    <ellipse cx="404" cy="548" rx="78" ry="90" fill="#1c1433"/>
+    <ellipse cx="620" cy="548" rx="78" ry="90" fill="#1c1433"/>
+    <circle cx="430" cy="516" r="28" fill="#fff"/>
+    <circle cx="646" cy="516" r="28" fill="#fff"/>
+    <circle cx="384" cy="584" r="12" fill="#fff" opacity=".85"/>
+    <circle cx="600" cy="584" r="12" fill="#fff" opacity=".85"/>
+
+    <!-- blush -->
+    <ellipse cx="318" cy="652" rx="44" ry="24" fill="#ff4f9e" opacity=".6"/>
+    <ellipse cx="706" cy="652" rx="44" ry="24" fill="#ff4f9e" opacity=".6"/>
+
+    <!-- nostrils -->
+    <ellipse cx="490" cy="650" rx="9" ry="7" fill="#2f8f61"/>
+    <ellipse cx="534" cy="650" rx="9" ry="7" fill="#2f8f61"/>
+
+    <!-- smile + tiny fangs -->
+    <path d="M444 696 Q 512 744 580 696" fill="none" stroke="#1c1433" stroke-width="16" stroke-linecap="round"/>
+    <path d="M470 708 L480 742 L492 714 Z" fill="#fff" stroke="#fff" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M554 708 L544 742 L532 714 Z" fill="#fff" stroke="#fff" stroke-width="6" stroke-linejoin="round"/>
+  </g>
+</svg>

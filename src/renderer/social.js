@@ -1,0 +1,808 @@
+'use strict';
+/* Friends, presence, calling and ringing, the host's approval popups, settings
+ * for hosting/connection, and startup. Loaded last; ends with init(). */
+
+// ---------------------------------------------------------------- people
+function userName(id) {
+  if (id === 'me' || (id && id === S.me.id)) return S.me.name;
+  const u = S.users.get(id);
+  return u ? u.name : 'Someone';
+}
+function statusText(u) {
+  if (!u.online) return u.seen ? 'Offline · seen ' + ago(u.seen) : 'Offline';
+  if (u.call && u.call === S.call) return 'In your call';
+  if (u.call) {
+    const c = S.calls.get(u.call);
+    const others = c ? c.members.filter((id) => id !== u.id).map(userName) : [];
+    return others.length ? 'In a call with ' + others.join(', ') : 'In a call';
+  }
+  return 'Online';
+}
+const dotClass = (u) => (!u.online ? 'off' : u.call ? 'call' : 'on');
+function ago(ts) {
+  const s = (Date.now() - ts) / 1000;
+  if (s < 90) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + ' h ago';
+  const d = Math.round(s / 86400);
+  return d === 1 ? 'yesterday' : d + ' days ago';
+}
+const friends = () => [...S.users.values()].filter((u) => u.id !== S.me.id)
+  .sort((a, b) => (b.online - a.online) || (!!b.call - !!a.call) || a.name.localeCompare(b.name));
+
+// What the phone button next to someone does right now
+function callAction(u) {
+  if (!Net.online()) return { label: 'Offline', icon: I.phone, disabled: true };
+  if (!u.online) return { label: `${u.name} is offline`, icon: I.phone, disabled: true };
+  const c = S.call && S.calls.get(S.call);
+  if (S.call && u.call === S.call) return { label: 'In your call', icon: I.phone, disabled: true };
+  if (c && c.ringing.includes(u.id)) return { label: 'Ringing…', icon: I.phone, disabled: true, ringing: true };
+  if (S.call) return { label: 'Invite to your call', icon: I.phoneAdd, fn: () => callUser(u.id) };
+  if (u.call) return { label: 'Join their call', icon: I.join, fn: () => joinCallId(u.call) };
+  return { label: 'Call', icon: I.phone, fn: () => callUser(u.id) };
+}
+function callButton(u, cls) {
+  const a = callAction(u);
+  const b = document.createElement('button');
+  b.className = cls + (a.ringing ? ' ringing' : '') + (a.fn && u.call && !S.call ? ' join' : '');
+  b.title = a.label;
+  b.innerHTML = a.icon;
+  b.disabled = !!a.disabled;
+  b.onclick = (e) => { e.stopPropagation(); a.fn && a.fn(); };
+  return b;
+}
+
+// ---------------------------------------------------------------- server messages
+async function onNet(m, bin) {
+  switch (m.t) {
+    case 'welcome': {
+      S.me.id = m.you.id;
+      S.isOwner = !!m.you.owner;
+      Net.retries = 0;
+      const avatars = m.avatars || {};
+      applyRoster(m, avatars);
+      S.unreadDm = new Map(Object.entries(m.unread || {}));
+      S.missed = new Map();
+      const seen = store.get('missedSeen', {});
+      for (const [id, x] of Object.entries(m.missed || {})) if (x && x.ts > (seen[id] || 0)) S.missed.set(id, { n: +x.n || 1, ts: +x.ts });
+      Convs.clear(); // pick up whatever arrived while we were away
+      Net.setStatus('online');
+      // Picture or name changed while we waited for approval: the server didn't take it then
+      const mine = m.users.find((u) => u.id === S.me.id);
+      if (mine && mine.name !== S.me.name) Net.send({ t: 'profile', name: S.me.name });
+      if ((avatars[S.me.id] || null) !== (S.avatar || null)) Net.send({ t: 'profile', avatar: S.avatar || null });
+      if (S.view === 'dm' && S.dm) openConversation(S.dm);
+      updateBadge();
+      if ($('#settings') && !$('#settings').classList.contains('hidden')) renderHostSettings();
+      break;
+    }
+    case 'roster': applyRoster(m); break;
+    case 'avatar': {
+      const u = S.users.get(m.id);
+      if (u) u.avatar = validAvatar(m.d);
+      renderNav(); render();
+      if (S.view === 'dm' && S.dm === m.id) renderDm(false);
+      break;
+    }
+    case 'pending': Net.setStatus('pending', m.code); break;
+    case 'admin': onAdmin(m); break;
+
+    case 'joined': await onJoined(m); break;
+    case 'peer-joined': {
+      if (m.call !== S.call) return;
+      const p = addPeer(m.id, false);
+      sendState(p.id);
+      sysMsg(`${userName(m.id)} joined`);
+      sound('join');
+      updateRingback();
+      break;
+    }
+    case 'peer-left': {
+      const p = S.peers.get(m.id);
+      if (p) { sysMsg(`${userName(m.id)} left`); removePeer(p.id); sound('leave'); }
+      maybeEndLonelyCall();
+      break;
+    }
+    case 'relay': case 'bcast': return onCallData(m.from, m.data);
+    case 'call-fail':
+      toast(m.error || "Couldn't join that call.", true);
+      if (!S.call) releaseMic();
+      break;
+    case 'ring': onRing(m); break;
+    case 'ring-end': onRingEnd(m); break;
+
+    case 'dm': return onDm(m.m);
+    case 'history': return onHistory(m);
+    case 'dm-del': return onDmDel(m);
+    case 'up-done': case 'up-fail': case 'chunk': case 'get-fail': return Files.onMsg(m, bin);
+    case 'update': return Updater.onOffer(m.u);
+    case 'upd-chunk': return Updater.onChunk(m, bin);
+    case 'upd-fail': return Updater.fail("The host stopped offering that update.");
+  }
+}
+
+function applyRoster(m, avatars) {
+  const old = S.users;
+  S.users = new Map(m.users.map((u) => [u.id, { ...u, avatar: avatars ? validAvatar(avatars[u.id]) : (old.get(u.id) || {}).avatar || null }]));
+  if (S.users.has(S.me.id)) S.users.get(S.me.id).avatar = S.avatar;
+  S.calls = new Map(m.calls.map((c) => [c.id, c]));
+  if (S.dm && !S.users.has(S.dm)) { S.dm = null; if (S.view === 'dm') showView(S.call ? 'call' : 'empty'); }
+  if (S.incoming && !S.calls.has(S.incoming.call)) { S.incoming = null; renderRing(); }
+  renderNav();
+  if (S.view === 'dm' && S.dm) renderDmHead();
+  if (S.call) renderStage();
+  updateRingback();
+}
+
+function onNetStatus() {
+  renderNav();
+  if (S.view === 'dm' && S.dm) renderDmHead();
+}
+// The connection dropped: whatever was in flight is gone
+function onNetClosed() {
+  Files.failAll();
+  if (Updater.state === 'downloading') Updater.fail('Lost the connection while downloading the update.');
+  for (const u of S.users.values()) { u.online = false; u.call = null; }
+  S.calls.clear();
+  if (S.call) { endCall(); toast('Lost the connection to the server, so the call ended.', true); }
+  if (S.incoming) { S.incoming = null; renderRing(); }
+  Tones.stop();
+  renderNav();
+}
+
+// ---------------------------------------------------------------- calls
+let micBusy = null;
+async function prepareMic() {
+  if (S.micStream) return;
+  if (!micBusy) micBusy = (async () => {
+    S.micStream = await startMic();
+    if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = !S.muted && !S.deafened;
+    audioCtx().resume();
+  })().finally(() => { micBusy = null; });
+  return micBusy;
+}
+function releaseMic() {
+  Mic.stop();
+  S.micStream = null;
+}
+
+async function callUser(id) {
+  if (!Net.online()) return;
+  if (!S.call) await prepareMic();
+  Net.send({ t: 'call', to: id });
+}
+async function joinCallId(callId) {
+  if (!Net.online()) return;
+  await prepareMic();
+  Net.send({ t: 'join', call: callId });
+}
+async function answerCall(accept) {
+  const inc = S.incoming;
+  if (!inc) return;
+  S.incoming = null;
+  renderRing();
+  updateRingback();
+  if (accept) await prepareMic();
+  Net.send({ t: 'answer', call: inc.call, accept });
+}
+function leaveCall() {
+  if (!S.call) return;
+  Net.send({ t: 'leave' });
+  endCall();
+  sound('leave');
+}
+
+async function onJoined(m) {
+  if (S.call && S.call !== m.call) await endCall({ keepMic: true }); // switched calls
+  await prepareMic();
+  S.call = m.call;
+  if (S.incoming && S.incoming.call === m.call) { S.incoming = null; renderRing(); }
+  S.unread = 0;
+  $('#messages').innerHTML = '';
+  callChat.last = null;
+  sysMsg(m.peers.length ? 'You joined the call' : 'Call started');
+  for (const id of m.peers) addPeer(id, true);
+  sendState();
+  showView('call');
+  render();
+  renderNav();
+  updateRingback();
+}
+
+// Hang up locally (the server already knows, or the connection is gone)
+async function endCall({ keepMic = false } = {}) {
+  S.call = null;
+  await stopShare();
+  for (const id of [...S.peers.keys()]) removePeer(id);
+  if (!keepMic) releaseMic();
+  S.unread = 0;
+  for (const t of talking.values()) clearTimeout(t);
+  talking.clear();
+  S.meSpeaking = false;
+  setFocus(null);
+  if (S.view === 'call') showView(S.dm ? 'dm' : 'empty');
+  updateRingback();
+  renderNav();
+}
+
+// Alone in a call nobody is being rung into: hang up instead of sitting there.
+// `done` is someone whose ringing just ended (the updated list may not be here yet).
+function maybeEndLonelyCall(done) {
+  const lonely = () => {
+    const c = S.call && S.calls.get(S.call);
+    return S.call && S.peers.size === 0 && (!c || !c.ringing.some((id) => id !== done));
+  };
+  if (lonely()) setTimeout(() => { if (lonely()) leaveCall(); }, 600);
+}
+
+// ---------------------------------------------------------------- ringing
+function onRing(m) {
+  if (!S.users.has(m.from)) return;
+  S.incoming = { call: m.call, from: m.from };
+  renderRing();
+  updateRingback();
+  api().attention({ show: true });
+  notify(`${userName(m.from)} is calling`, 'Open Choopa Chat to answer.', () => {});
+}
+function onRingEnd(m) {
+  if (m.from) { // I was being rung
+    if (S.incoming && S.incoming.call === m.call) { S.incoming = null; renderRing(); }
+    if (m.why === 'missed') { toast(`Missed call from ${userName(m.from)}`); notify('Missed call', `${userName(m.from)} tried to call you.`, () => openConversation(m.from)); }
+  } else if (m.to) { // someone I rang
+    const name = userName(m.to);
+    toast({ declined: `${name} declined.`, timeout: `${name} didn't answer.`, offline: `${name} is offline.` }[m.why] || `${name} can't talk right now.`);
+    if (!S.call) releaseMic(); // the call never started
+    else maybeEndLonelyCall(m.to);
+  }
+  updateRingback();
+}
+function renderRing() {
+  const box = $('#ring');
+  const inc = S.incoming;
+  box.classList.toggle('hidden', !inc);
+  if (!inc) return;
+  const u = S.users.get(inc.from) || { name: 'Someone' };
+  fillAvatar(box.querySelector('.avatar'), u.name, u.avatar);
+  box.querySelector('b').textContent = u.name;
+  box.querySelector('.ring-sub').textContent = S.call ? 'is calling you. Answering leaves your current call.' : 'is calling you…';
+}
+
+// Ringtone for incoming calls, quieter ringback while I wait for someone to answer
+const Tones = {
+  kind: null, timer: null,
+  start(kind) {
+    if (this.kind === kind) return;
+    this.stop();
+    this.kind = kind;
+    const play = () => {
+      const ctx = audioCtx();
+      ctx.resume();
+      const t0 = ctx.currentTime + 0.02;
+      const notes = kind === 'ring'
+        ? [[784, 0], [988, 0.16], [784, 0.32], [988, 0.48], [784, 0.9], [988, 1.06], [784, 1.22], [988, 1.38]]
+        : [[440, 0], [440, 0.45]];
+      const vol = kind === 'ring' ? 0.11 : 0.05, len = kind === 'ring' ? 0.14 : 0.36;
+      for (const [f, at] of notes) {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = 'sine'; o.frequency.value = f;
+        g.gain.setValueAtTime(0, t0 + at);
+        g.gain.linearRampToValueAtTime(vol, t0 + at + 0.015);
+        g.gain.setValueAtTime(vol, t0 + at + len - 0.03);
+        g.gain.linearRampToValueAtTime(0, t0 + at + len);
+        o.connect(g).connect(ctx.destination);
+        o.start(t0 + at); o.stop(t0 + at + len + 0.02);
+      }
+    };
+    play();
+    this.timer = setInterval(play, kind === 'ring' ? 3000 : 3200);
+  },
+  stop() { clearInterval(this.timer); this.timer = null; this.kind = null; },
+};
+function updateRingback() {
+  const c = S.call && S.calls.get(S.call);
+  if (S.incoming) Tones.start('ring');
+  else if (c && c.ringing.length && S.peers.size === 0) Tones.start('back');
+  else Tones.stop();
+}
+
+// ---------------------------------------------------------------- host: approving people
+const seenRequests = new Set();
+function onAdmin(m) {
+  S.admin = m;
+  const fresh = m.requests.filter((r) => !seenRequests.has(r.id));
+  for (const r of fresh) seenRequests.add(r.id);
+  if (fresh.length) {
+    sound('join');
+    api().attention({ show: true });
+    notify(`${fresh[0].name} wants to join`, 'Open Choopa Chat to let them in.', () => showApproval());
+    showApproval();
+  } else if (!$('#approve').classList.contains('hidden')) showApproval();
+  renderNav();
+  if (!$('#settings').classList.contains('hidden')) renderHostSettings();
+}
+function showApproval(id) {
+  const box = $('#approve');
+  const r = S.admin.requests.find((x) => x.id === id) || S.admin.requests[0];
+  if (!r) return box.classList.add('hidden');
+  box.dataset.id = r.id;
+  fillAvatar(box.querySelector('.avatar'), r.name, validAvatar(r.avatar));
+  box.querySelector('.ap-name').textContent = r.name;
+  box.querySelector('.ap-code').textContent = r.code;
+  box.querySelector('.ap-more').textContent = S.admin.requests.length > 1 ? `${S.admin.requests.length - 1} more waiting` : '';
+  box.classList.remove('hidden');
+}
+function decide(id, allow) {
+  Net.send({ t: 'approve', id, allow });
+  S.admin.requests = S.admin.requests.filter((r) => r.id !== id);
+  $('#approve').classList.add('hidden');
+  if (S.admin.requests.length) setTimeout(() => showApproval(), 250);
+  renderNav();
+}
+
+// ---------------------------------------------------------------- views
+function showView(v) {
+  S.view = v;
+  $('#pane-empty').classList.toggle('active', v === 'empty');
+  $('#pane-dm').classList.toggle('active', v === 'dm');
+  $('#call').classList.toggle('active', v === 'call');
+  if (v !== 'call') setFocus(null);
+  else { S.unread = 0; render(); }
+  renderNav();
+}
+
+function renderNav() {
+  renderBanner();
+  renderRequests();
+  renderMissed();
+  renderCallbox();
+  renderFriends();
+  renderMeBar();
+}
+
+const BANNERS = {
+  connecting: () => ['Connecting…'],
+  offline: (d) => [`Can't reach ${serverLabel()}. Trying again in ${d || 1}s.`,
+    store.get('hosting', false) ? '' : "Is the host's PC on, with Choopa Chat open? If the address is wrong, change it in Settings.",
+    ['Settings', () => openSettings()]],
+  pending: (code) => ['Waiting for the host to let you in.', `Your code: <b>${esc(code || '')}</b>. The host sees the same code.`],
+  blocked: () => ["The host didn't let you in."],
+  removed: () => ['The host removed you from the group.', '', ['Ask again', () => Net.connect()]],
+  replaced: () => ['Choopa Chat was opened somewhere else with your identity.', '', ['Use it here', () => Net.connect()]],
+  busy: () => ['The server is busy. Trying again soon.'],
+  keychanged: () => ["The server's identity changed.", "That's expected if the host reinstalled Choopa Chat. Otherwise someone may be pretending to be the server, so check with the host first.", ['Trust the new server', () => Net.trustNewServer()]],
+  noserver: () => ['No server address set.', '', ['Settings', () => openSettings()]],
+  hostfail: (d) => ["Couldn't start the server.", esc(d || ''), ['Settings', () => openSettings()]],
+};
+function serverLabel() {
+  const u = Net.url || serverUrl() || '';
+  return store.get('hosting', false) ? 'your own server' : u.replace(/^ws:\/\//, '').replace(/:47800$/, '');
+}
+function renderBanner() {
+  const el = $('#banner');
+  const b = Net.status !== 'online' && BANNERS[Net.status];
+  el.classList.toggle('hidden', !b);
+  if (!b) return;
+  const [title, sub, action] = b(Net.detail);
+  el.className = 'banner' + (['blocked', 'removed', 'keychanged', 'hostfail'].includes(Net.status) ? ' bad' : Net.status === 'pending' ? ' wait' : '');
+  el.innerHTML = `<div class="bt">${esc(title)}</div>${sub ? `<div class="bs">${sub}</div>` : ''}${action ? '<button></button>' : ''}`;
+  if (action) { el.querySelector('button').textContent = action[0]; el.querySelector('button').onclick = action[1]; }
+}
+// ---------------------------------------------------------------- app updates
+// The host's server offers new versions; one click downloads it over the normal
+// connection, checks it against the server's signature, installs it and restarts.
+const Updater = {
+  info: null,      // { version, platform, can }
+  offer: null,     // what the server offers
+  state: 'idle',   // idle | offered | downloading | installing | ready
+  progress: 0,
+  async init() { this.info = await api().update.info(); },
+  newer(a, b) {
+    const x = a.split('.').map(Number), y = b.split('.').map(Number);
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+    return false;
+  },
+  onOffer(u) {
+    if (!this.info || !u || u.platform !== this.info.platform || typeof u.version !== 'string' || !this.newer(u.version, this.info.version)) return;
+    if (['downloading', 'installing', 'ready'].includes(this.state)) return;
+    this.offer = u;
+    this.state = 'offered';
+    renderUpdate();
+  },
+  async start() {
+    const u = this.offer;
+    if (!u || this.state !== 'offered' || !Net.online()) return;
+    try { await api().update.begin(u); } catch { return this.fail("Couldn't start the update."); }
+    this.state = 'downloading';
+    this.progress = 0;
+    renderUpdate();
+    Net.send({ t: 'upd-get', platform: u.platform, version: u.version });
+  },
+  async onChunk(m, bin) {
+    if (this.state !== 'downloading' || !this.offer || m.version !== this.offer.version) return;
+    try { await api().update.chunk(m.i, bin); } catch { return this.fail('The update download went wrong. Try again.'); }
+    const pct = Math.floor(((m.i + 1) / m.n) * 100);
+    if (pct !== Math.floor(this.progress * 100)) { this.progress = (m.i + 1) / m.n; renderUpdate(); }
+    if (m.i + 1 < m.n) return;
+    const r = await api().update.finish(Net.serverPub);
+    if (!r.ok) return this.fail(r.error);
+    this.state = 'installing';
+    renderUpdate();
+    if (!(await api().update.install())) { this.state = 'ready'; renderUpdate(); }
+  },
+  fail(msg) {
+    if (this.state !== 'downloading') return;
+    this.state = 'offered';
+    renderUpdate();
+    toast(msg, true);
+  },
+};
+function renderUpdate() {
+  const el = $('#update-bar');
+  const u = Updater.offer, st = Updater.state;
+  el.classList.toggle('hidden', !u || st === 'idle');
+  if (!u) return;
+  const can = Updater.info && Updater.info.can;
+  let title, sub = '', btn = null;
+  if (st === 'offered') {
+    title = `Choopa Chat ${u.version} is out`;
+    if (can) { sub = `You have ${Updater.info.version}. Updating takes a moment and restarts the app.`; btn = ['Update now', () => Updater.start()]; }
+    else sub = 'This copy can\'t update itself. Ask the host for the new installer.';
+  } else if (st === 'downloading') title = `Downloading the update… ${Math.floor(Updater.progress * 100)}%`;
+  else if (st === 'installing') title = 'Installing… Choopa Chat will restart.';
+  else title = 'Update downloaded.';
+  el.innerHTML = `<div class="bt">${esc(title)}</div>${sub ? `<div class="bs">${esc(sub)}</div>` : ''}` +
+    (st === 'downloading' ? `<div class="up-progress"><i style="width:${Math.floor(Updater.progress * 100)}%"></i></div>` : '') + (btn ? '<button class="primary"></button>' : '');
+  if (btn) { el.querySelector('button').textContent = btn[0]; el.querySelector('button').onclick = btn[1]; }
+}
+async function publishUpdate() {
+  const r = await api().update.publish();
+  if (r.ok) toast(`Version ${r.u.version} is now offered to everyone.`);
+  else if (r.error) toast(r.error, true);
+  renderHostSettings();
+}
+
+function renderRequests() {
+  const el = $('#requests');
+  const n = S.isOwner && Net.online() ? S.admin.requests.length : 0;
+  el.classList.toggle('hidden', !n);
+  if (!n) return;
+  el.innerHTML = `<span class="req-dot"></span>${n === 1 ? `${esc(S.admin.requests[0].name)} wants to join` : `${n} people want to join`}<span class="grow"></span><b>Review</b>`;
+  el.onclick = () => showApproval();
+}
+// Missed calls stay here until you open that conversation, call back or dismiss them
+let missedKey = '';
+function renderMissed() {
+  const box = $('#missed');
+  const list = [...S.missed].filter(([id]) => S.users.has(id)).sort((a, b) => b[1].ts - a[1].ts);
+  box.classList.toggle('hidden', !list.length);
+  // Only rebuild when something shown changed: presence updates arrive often, and
+  // replacing the buttons between mouse-down and mouse-up would swallow the click
+  const key = JSON.stringify(list.map(([id, x]) => { const u = S.users.get(id); return [id, x.n, x.ts, u.name, !!u.avatar, u.online, Net.online()]; }));
+  if (key === missedKey && box.childElementCount) return;
+  missedKey = key;
+  box.innerHTML = '';
+  for (const [id, x] of list) {
+    const u = S.users.get(id);
+    const d = new Date(x.ts);
+    const when = (d.toDateString() === new Date().toDateString() ? '' : dayLabel(x.ts) + ', ') + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const el = document.createElement('div');
+    el.className = 'missed-card';
+    el.innerHTML = `<span class="mc-icon">${I.phoneMissed}</span><div class="avatar"></div>
+      <div class="mc-meta"><div class="mc-title"></div><div class="mc-sub"></div></div>
+      <button class="mc-back"></button><button class="mc-x" title="Dismiss">${I.cross}</button>`;
+    const back = el.querySelector('.mc-back');
+    back.innerHTML = I.phone;
+    const canCall = u.online && Net.online();
+    back.classList.toggle('off', !canCall);
+    back.title = canCall ? `Call ${u.name} back` : `${u.name} is offline right now`;
+    fillAvatar(el.querySelector('.avatar'), u.name, u.avatar);
+    el.querySelector('.mc-title').textContent = x.n > 1 ? `${x.n} missed calls` : 'Missed call';
+    el.querySelector('.mc-sub').textContent = `${u.name} · ${when}`;
+    el.onclick = () => openConversation(id);
+    el.querySelector('.mc-back').onclick = (e) => { e.stopPropagation(); callBack(id); };
+    el.querySelector('.mc-x').onclick = (e) => { e.stopPropagation(); dismissMissed(id); };
+    box.appendChild(el);
+  }
+}
+function dismissMissed(id) {
+  const x = S.missed.get(id);
+  if (!x) return;
+  const seen = store.get('missedSeen', {});
+  seen[id] = x.ts;
+  store.set('missedSeen', seen);
+  S.missed.delete(id);
+  renderNav();
+}
+// Only clears the missed call once a call is actually placed
+function callBack(id) {
+  const u = S.users.get(id);
+  if (!u) return;
+  if (!Net.online()) return toast("You're offline right now.", true);
+  if (!u.online) return toast(`${u.name} is offline right now. Try again when they're back.`);
+  if (S.call && u.call === S.call) { dismissMissed(id); return showView('call'); } // already talking
+  dismissMissed(id);
+  if (u.call) return joinCallId(u.call); // in another call: join them
+  callUser(id);
+}
+function renderCallbox() {
+  const box = $('#callbox');
+  box.classList.toggle('hidden', !S.call);
+  if (!S.call) return;
+  $('#callbox-open').classList.toggle('hidden', S.view === 'call');
+  $('#callbox-leave').innerHTML = I.leave;
+}
+function renderFriends() {
+  const ul = $('#friends');
+  const list = friends();
+  ul.innerHTML = '';
+  $('#friends-empty').classList.toggle('hidden', list.length > 0 || Net.status !== 'online');
+  if (!list.length && Net.status === 'online') $('#friends-empty').textContent = S.isOwner
+    ? 'No friends yet. When someone opens Choopa Chat for the first time, you\'ll get a popup to let them in.'
+    : 'Nobody else is here yet.';
+  for (const u of list) {
+    const li = document.createElement('li');
+    li.className = 'friend' + (S.view === 'dm' && S.dm === u.id ? ' sel' : '') + (u.online ? '' : ' offline');
+    li.dataset.id = u.id;
+    const unread = S.unreadDm.get(u.id) || 0;
+    if (S.missed.has(u.id)) li.classList.add('has-missed');
+    li.innerHTML = `<div class="av-wrap"><div class="avatar"></div><span class="dot ${dotClass(u)}"></span></div>
+      <div class="fmeta"><div class="fname"></div><div class="fstatus"></div></div>
+      ${unread ? `<span class="unread">${unread > 99 ? '99+' : unread}</span>` : ''}`;
+    fillAvatar(li.querySelector('.avatar'), u.name, u.avatar);
+    li.querySelector('.fname').textContent = u.name;
+    if (u.owner) li.querySelector('.fname').insertAdjacentHTML('beforeend', `<span class="host-tag" title="Runs the server">${I.crown}</span>`);
+    li.querySelector('.fstatus').textContent = statusText(u);
+    if (S.missed.has(u.id)) li.querySelector('.fstatus').insertAdjacentHTML('afterbegin', `<span class="f-missed" title="Missed call">${I.phoneMissed}</span>`);
+    const a = callAction(u);
+    if (!(S.call && u.call === S.call)) li.appendChild(callButton(u, 'fcall' + (a.disabled ? '' : ' live')));
+    li.onclick = () => openConversation(u.id);
+    ul.appendChild(li);
+  }
+}
+function renderMeBar() {
+  const bar = $('#me-bar');
+  if (!bar) return;
+  fillAvatar(bar.querySelector('.avatar'), S.me.name || '?', S.avatar);
+  bar.querySelector('.me-name').textContent = S.me.name;
+  const st = Net.status === 'online' ? (S.call ? 'In a call' : 'Online') : Net.status === 'pending' ? 'Waiting for approval' : Net.status === 'connecting' ? 'Connecting…' : 'Offline';
+  bar.querySelector('.me-status').textContent = st;
+  bar.querySelector('.dot').className = 'dot ' + (Net.status === 'online' ? (S.call ? 'call' : 'on') : 'off');
+  const mic = $('#me-mic'), deaf = $('#me-deafen');
+  mic.innerHTML = S.muted ? I.micOff : I.mic;
+  mic.classList.toggle('off', S.muted);
+  deaf.innerHTML = S.deafened ? I.headOff : I.head;
+  deaf.classList.toggle('off', S.deafened);
+  $('#me-settings').innerHTML = I.gear;
+}
+function renderDmHead() {
+  const u = S.users.get(S.dm);
+  if (!u) return;
+  fillAvatar($('#dm-head .avatar'), u.name, u.avatar);
+  $('#dm-head .dm-name').textContent = u.name;
+  $('#dm-head .dm-status').textContent = statusText(u);
+  $('#dm-head .dot').className = 'dot ' + dotClass(u);
+  renderDmCallButton();
+}
+function renderDmCallButton() {
+  const u = S.users.get(S.dm);
+  const slot = $('#dm-call');
+  slot.innerHTML = '';
+  if (!u) return;
+  const a = callAction(u);
+  if (S.call && u.call === S.call) {
+    const b = document.createElement('button');
+    b.className = 'dm-callbtn';
+    b.innerHTML = I.phone + '<span>Open call</span>';
+    b.onclick = () => showView('call');
+    return slot.appendChild(b);
+  }
+  const b = callButton(u, 'dm-callbtn');
+  b.insertAdjacentHTML('beforeend', `<span>${esc(a.label)}</span>`);
+  slot.appendChild(b);
+}
+
+// ---------------------------------------------------------------- notifications
+function notify(title, body, onClick) {
+  if (document.hasFocus()) return;
+  try {
+    const n = new Notification(title, { body, icon: 'logo.png', silent: true });
+    n.onclick = () => { api().showWindow(); onClick && onClick(); };
+  } catch {}
+}
+function updateBadge() {
+  let n = 0;
+  for (const v of S.unreadDm.values()) n += v;
+  api().setBadge(n);
+}
+
+// ---------------------------------------------------------------- settings: profile, connection, hosting, friends
+async function openSettings() {
+  $('#set-name').value = S.me.name;
+  renderAvatarPickers();
+  $('#set-tray').checked = store.get('closeToTray', true);
+  $('#set-autostart').checked = !!S.config.autostart;
+  renderHostSettings();
+  await fillDevices();
+  $('#settings').classList.remove('hidden');
+}
+async function renderHostSettings() {
+  const hosting = store.get('hosting', false);
+  $('#set-hosting').checked = hosting;
+  $('#host-fields').classList.toggle('hidden', !hosting);
+  $('#server-fields').classList.toggle('hidden', hosting);
+  $('#set-server').placeholder = S.config.server || 'name.duckdns.org';
+  $('#set-server').value = store.get('server', '');
+  $('#server-hint').textContent = S.config.server
+    ? `Leave empty to use ${S.config.server} (built in, port ${S.config.port || DEFAULT_PORT}). If the host uses another port, enter address:port.`
+    : 'Ask the host for their address.';
+  $('#set-port').value = store.get('hostPort', S.config.port || DEFAULT_PORT);
+  $('#set-dd-domain').value = store.get('ddDomain', '');
+  $('#set-dd-domain').placeholder = S.config.server ? `${S.config.server} (built in)` : 'name.duckdns.org';
+  $('#set-dd-token').value = store.get('ddToken', '');
+  const st = await api().hostStatus();
+  const dd = st.duckdns || {};
+  const lines = [];
+  if (hosting) {
+    lines.push(st.running ? `Server running on port ${st.port}. Forward TCP ${st.port} on your router to this PC.` : 'Server not running.');
+    if (dd.state === 'ok') lines.push(`DuckDNS updated: points to ${dd.ip || 'this PC'} (${new Date(dd.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`);
+    else if (dd.state === 'error') lines.push('DuckDNS: ' + dd.error);
+    else if (dd.state === 'updating') lines.push('DuckDNS: updating…');
+    else lines.push('DuckDNS: not set up.');
+  }
+  $('#host-status').textContent = lines.join('\n');
+  const offered = Object.values(st.updates || {}).map((u) => `${u.version} for ${u.platform === 'win32' ? 'Windows' : 'Linux'}`);
+  $('#update-status').textContent = offered.length ? `Offering ${offered.join(' and ')}.` : 'No update offered yet.';
+  $('#update-publish').disabled = !st.running;
+  // Friends (host only)
+  const box = $('#members');
+  $('#members-group').classList.toggle('hidden', !S.isOwner);
+  if (!S.isOwner) return;
+  box.innerHTML = '';
+  const reqs = S.admin.requests, mems = S.admin.members.filter((m) => !m.owner);
+  if (!reqs.length && !mems.length) box.innerHTML = '<div class="hint2">Nobody yet.</div>';
+  for (const r of reqs) box.appendChild(memberRow(r.name, `Wants to join · code ${r.code}`, [['Allow', () => decide(r.id, true), 'primary'], ['Deny', () => decide(r.id, false)]], validAvatar(r.avatar)));
+  for (const m of mems) {
+    const u = S.users.get(m.id);
+    if (m.status === 'blocked') box.appendChild(memberRow(m.name, 'Denied', [['Unblock', () => Net.send({ t: 'remove', id: m.id })]]));
+    else box.appendChild(memberRow(m.name, u && u.online ? 'Online' : m.seen ? 'Seen ' + ago(m.seen) : 'Never connected',
+      [['Remove', () => { if (confirm(`Remove ${m.name}? They'll have to ask to join again.`)) Net.send({ t: 'remove', id: m.id }); }]], u && u.avatar));
+  }
+}
+function memberRow(name, sub, actions, avatar) {
+  const row = document.createElement('div');
+  row.className = 'member';
+  row.innerHTML = '<div class="avatar"></div><div class="mm"><div class="mn"></div><div class="ms"></div></div>';
+  fillAvatar(row.querySelector('.avatar'), name, avatar);
+  row.querySelector('.mn').textContent = name;
+  row.querySelector('.ms').textContent = sub;
+  for (const [label, fn, cls] of actions) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    if (cls) b.className = cls;
+    b.onclick = fn;
+    row.appendChild(b);
+  }
+  return row;
+}
+
+async function startHosting() {
+  const port = +store.get('hostPort', S.config.port || DEFAULT_PORT);
+  try {
+    await api().startHost({ port, ownerPub: Me.pub, duckdns: { domain: store.get('ddDomain', '') || S.config.server || '', token: store.get('ddToken', '') } });
+    return true;
+  } catch (e) {
+    Net.drop();
+    Net.setStatus('hostfail', `Port ${port} might be in use by another program.`);
+    return false;
+  }
+}
+async function applyConnection() {
+  if (store.get('hosting', false)) { if (!(await startHosting())) return; }
+  else await api().stopHost();
+  Net.connect();
+  setTimeout(renderHostSettings, 1500);
+}
+
+// ---------------------------------------------------------------- first run
+function showSetup() {
+  $('#setup').classList.add('active');
+  $('#main').classList.remove('active');
+  $('#setup-name').value = S.me.name;
+  $('#setup-server').placeholder = S.config.server ? `${S.config.server} (built in)` : 'name.duckdns.org';
+  $('#setup-server-row span').textContent = S.config.server ? 'Server address (optional)' : 'Server address';
+  const sync = () => $('#setup-server-row').classList.toggle('hidden', $('#setup-host').checked);
+  $('#setup-host').onchange = sync;
+  sync();
+  renderAvatarPickers();
+  setTimeout(() => $('#setup-name').focus(), 0);
+}
+function finishSetup() {
+  const name = $('#setup-name').value.trim();
+  const err = $('#setup-error');
+  if (!name) return (err.textContent = 'Enter your name.');
+  const host = $('#setup-host').checked;
+  const server = $('#setup-server').value.trim();
+  if (!host && !S.config.server && !server) return (err.textContent = "Enter the host's address.");
+  store.set('name', name);
+  store.set('hosting', host);
+  if (server) store.set('server', server);
+  S.me.name = name;
+  start();
+}
+
+async function start() {
+  $('#setup').classList.remove('active');
+  $('#main').classList.add('active');
+  showView('empty');
+  render();
+  if (store.get('hosting', false) && !(await startHosting())) return renderNav();
+  Net.connect();
+}
+
+// ---------------------------------------------------------------- wiring
+function wireSocial() {
+  $('#setup-go').onclick = finishSetup;
+  $$('#setup input').forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') finishSetup(); }));
+  $('#setup-name').addEventListener('input', renderAvatarPickers);
+
+  $('#me-mic').onclick = () => setMuted(!S.muted);
+  $('#me-deafen').onclick = () => setDeafened(!S.deafened);
+  $('#me-settings').onclick = openSettings;
+  $('#callbox-open').onclick = () => showView('call');
+  $('#callbox-head').onclick = (e) => { if (!e.target.closest('button')) showView('call'); };
+  $('#callbox-leave').onclick = () => leaveCall();
+
+  $('#ring-yes').innerHTML = I.phone;
+  $('#ring-no').innerHTML = I.leave;
+  $('#ring-yes').onclick = () => answerCall(true);
+  $('#ring-no').onclick = () => answerCall(false);
+
+  $('#ap-allow').onclick = () => decide($('#approve').dataset.id, true);
+  $('#ap-deny').onclick = () => decide($('#approve').dataset.id, false);
+
+  // settings
+  $('#set-name').addEventListener('change', () => {
+    const name = $('#set-name').value.trim().slice(0, 32);
+    if (!name) { $('#set-name').value = S.me.name; return; }
+    S.me.name = name;
+    store.set('name', name);
+    Net.send({ t: 'profile', name });
+    renderAvatarPickers(); renderNav(); render();
+  });
+  $('#set-tray').onchange = (e) => { store.set('closeToTray', e.target.checked); api().setPrefs({ closeToTray: e.target.checked }); };
+  $('#set-autostart').onchange = async (e) => {
+    const r = await api().setPrefs({ autostart: e.target.checked });
+    if (!r.ok) { toast(r.error, true); e.target.checked = !e.target.checked; }
+    S.config.autostart = e.target.checked;
+  };
+  $('#set-hosting').onchange = (e) => {
+    if (e.target.checked && !confirm('Make this PC the server? Everyone connects to it, so it needs to be on (with Choopa Chat open or in the tray) for anyone to chat or call.')) { e.target.checked = false; return; }
+    store.set('hosting', e.target.checked);
+    renderHostSettings();
+    applyConnection();
+  };
+  $('#update-publish').onclick = publishUpdate;
+  $('#host-apply').onclick = () => {
+    const port = +$('#set-port').value;
+    if (!(port >= 1024 && port <= 65535)) return toast('Pick a port between 1024 and 65535.', true);
+    store.set('hostPort', port);
+    store.set('ddDomain', $('#set-dd-domain').value.trim());
+    store.set('ddToken', $('#set-dd-token').value.trim());
+    applyConnection();
+  };
+  $('#server-apply').onclick = () => { store.set('server', $('#set-server').value.trim()); applyConnection(); };
+  $('#set-server').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#server-apply').click(); });
+}
+
+(async function init() {
+  S.env = await api().platform();
+  S.config = { ...S.config, ...(await api().config()) };
+  await Updater.init();
+  await loadIdentity();
+  S.me.name = store.get('name', '');
+  wireCall();
+  wireChat();
+  wireSocial();
+  api().setPrefs({ closeToTray: store.get('closeToTray', true) });
+  if (!S.me.name) showSetup(); else start();
+})();

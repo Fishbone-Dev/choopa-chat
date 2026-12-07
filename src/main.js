@@ -1,0 +1,352 @@
+// Choopa Chat main process
+const { app, BrowserWindow, ipcMain, desktopCapturer, session, shell, protocol, net, Tray, Menu, nativeImage, clipboard, dialog } = require('electron');
+const { pathToFileURL } = require('url');
+const path = require('path');
+const os = require('os');
+const fs = require('fs');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { updateManifest } = require('./proto');
+const { startServer } = require('./server');
+const linuxAudio = require('./linux-audio');
+const duckdns = require('./duckdns');
+// Built-in server address. config.local.json (not in git) overrides it, so a
+// group can build its own copy with its own address.
+const CONFIG = { ...require('./config.json'), ...(() => { try { return require('./config.local.json'); } catch { return {}; } })() };
+
+// Wayland screen capture via PipeWire portal
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
+}
+
+// Serve the UI from app://choopa/ so fetch() and AudioWorklets work (they don't on file://)
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+]);
+const RENDERER_DIR = path.join(__dirname, 'renderer');
+const ICON = path.join(__dirname, 'icon.png');
+
+let win = null;
+let tray = null;
+const TEST = !!process.env.CHOOPA_TEST; // set by tests/harness.js
+let server = null;
+let quitting = false;
+let prefs = { closeToTray: true };
+let pendingShare = null; // { sourceId, audio }
+const startHidden = process.argv.includes('--hidden');
+
+// One copy at a time: opening it again just shows the running one
+if (!app.requestSingleInstanceLock()) app.exit(0);
+app.on('second-instance', () => showWindow());
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1200,
+    height: 760,
+    minWidth: 820,
+    minHeight: 520,
+    show: !startHidden,
+    backgroundColor: '#0a0a0a',
+    autoHideMenuBar: true,
+    title: 'Choopa Chat',
+    icon: ICON,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  win.setMenu(null);
+  win.loadURL('app://choopa/index.html');
+
+  // Closing the window keeps the app running in the tray, so friends can still call
+  win.on('close', (e) => {
+    if (!quitting && prefs.closeToTray && tray) { e.preventDefault(); win.hide(); }
+  });
+  win.on('focus', () => win.flashFrame(false));
+}
+
+// Every window only ever shows the app: external links open in the real browser,
+// and a file dropped in the wrong place or a stray link can't replace the page
+// (that page would also get the preload API).
+app.on('web-contents-created', (_e, wc) => {
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  wc.on('will-navigate', (e, url) => { if (!url.startsWith('app://choopa/')) e.preventDefault(); });
+});
+
+function showWindow() {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function createTray() {
+  try {
+    tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 32, height: 32 }));
+  } catch (e) { console.warn('no tray available', e); tray = null; return; }
+  tray.setToolTip('Choopa Chat');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Choopa Chat', click: showWindow },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { quitting = true; app.quit(); } },
+  ]));
+  tray.on('click', showWindow);
+}
+
+// Serves the UI and answers permission / screen-share requests for a session.
+// Exported so the tests can give each test window its own session.
+function setupSession(ses) {
+  ses.protocol.handle('app', (req) => {
+    const rel = decodeURIComponent(new URL(req.url).pathname).replace(/^\/+/, '');
+    const file = path.normalize(path.join(RENDERER_DIR, rel));
+    if (!file.startsWith(RENDERER_DIR + path.sep)) return new Response('forbidden', { status: 403 });
+    return net.fetch(pathToFileURL(file).toString());
+  });
+
+  // Allow mic / screen / notification permissions for our own page only
+  ses.setPermissionRequestHandler((wc, permission, cb) => {
+    cb(['media', 'display-capture', 'notifications', 'fullscreen'].includes(permission));
+  });
+
+  // getDisplayMedia() in the renderer lands here; we answer with the source
+  // the user picked in our own picker.
+  ses.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      const choice = pendingShare;
+      pendingShare = null;
+      let source = choice && sources.find((s) => s.id === choice.sourceId);
+      if (!source) source = sources[0]; // Wayland portal: single source chosen by the system dialog
+      if (!source) return callback({});
+      const result = { video: source };
+      // System audio loopback is supported by Chromium on Windows.
+      // On Linux we use our own PipeWire routing instead (see linux-audio.js).
+      if (choice && choice.audio && process.platform === 'win32') result.audio = 'loopback';
+      callback(result);
+    } catch (e) {
+      console.error('display media handler failed', e);
+      callback({});
+    }
+  });
+}
+
+app.whenReady().then(() => {
+  setupSession(session.defaultSession);
+  linuxAudio.cleanupStale();
+  createWindow();
+  if (!TEST) createTray(); // tests run in the background and shouldn't show up in the real tray
+});
+
+app.on('window-all-closed', () => app.quit());
+app.on('before-quit', () => {
+  quitting = true;
+  linuxAudio.teardown();
+  duckdns.stop();
+  if (server) server.close();
+});
+
+// ---------- start with the computer ----------
+const AUTOSTART_FILE = path.join(os.homedir(), '.config', 'autostart', 'choopa-chat.desktop');
+function setAutostart(on) {
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({ openAtLogin: !!on, args: ['--hidden'] });
+    return { ok: true };
+  }
+  if (process.platform !== 'linux') return { ok: false, error: 'Not supported here.' };
+  try {
+    if (!on) { fs.rmSync(AUTOSTART_FILE, { force: true }); return { ok: true }; }
+    const exe = process.env.APPIMAGE || (app.isPackaged ? process.execPath : null);
+    if (!exe) return { ok: false, error: 'Only works in the installed app, not when run from source.' };
+    fs.mkdirSync(path.dirname(AUTOSTART_FILE), { recursive: true });
+    fs.writeFileSync(AUTOSTART_FILE, `[Desktop Entry]\nType=Application\nName=Choopa Chat\nExec="${exe}" --hidden\nIcon=choopa-chat\nStartupWMClass=choopa-chat\nX-GNOME-Autostart-enabled=true\n`);
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+function autostartOn() {
+  if (process.platform === 'win32') return app.getLoginItemSettings({ args: ['--hidden'] }).openAtLogin;
+  return fs.existsSync(AUTOSTART_FILE);
+}
+
+// ---------- IPC ----------
+
+ipcMain.handle('platform', () => ({
+  platform: process.platform,
+  wayland: process.platform === 'linux' && (process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY),
+}));
+ipcMain.handle('config', () => ({ ...CONFIG, autostart: autostartOn() }));
+
+// The host's app runs the server; its own window connects to it like everyone else.
+ipcMain.handle('host:start', async (_e, { port, ownerPub, duckdns: dd }) => {
+  if (server && server.port === port) server.setOwner(ownerPub);
+  else {
+    if (server) { server.close(); server = null; }
+    server = await startServer({ port, dir: path.join(app.getPath('userData'), 'server'), ownerPub });
+  }
+  duckdns.start(dd || {});
+  return { port: server.port };
+});
+ipcMain.handle('host:stop', () => {
+  duckdns.stop();
+  if (server) server.close();
+  server = null;
+});
+ipcMain.handle('host:status', () => ({ updates: server ? server.updates() : {}, running: !!server, port: server && server.port, duckdns: duckdns.status(), addresses: localAddresses() }));
+
+// ---------- app updates ----------
+// Host: pick a freshly built installer and offer it to everyone.
+ipcMain.handle('update:publish', async () => {
+  if (!server) return { ok: false, error: 'The server isn\'t running.' };
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Pick the new version to send out',
+    defaultPath: app.isPackaged ? app.getPath('home') : path.join(__dirname, '..', 'dist'),
+    filters: [{ name: 'Choopa Chat installer', extensions: ['exe', 'AppImage'] }],
+    properties: ['openFile'],
+  });
+  if (r.canceled || !r.filePaths[0]) return { ok: false };
+  try { return { ok: true, u: server.publishUpdate(r.filePaths[0]) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+
+// Everyone: download (chunks come from the page, which holds the connection),
+// check the hash and the server's signature, then install and restart.
+// The installed app, not the portable exe or a run from source, can update itself.
+function canSelfUpdate() {
+  if (process.env.CHOOPA_TEST_UPDATES) return true;
+  if (process.platform === 'win32') return app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE;
+  if (process.platform === 'linux') return !!process.env.APPIMAGE;
+  return false;
+}
+let upd = null; // { u, file, fd, hash, next, ready }
+function dropUpdate() {
+  if (!upd) return;
+  try { if (upd.fd !== null) fs.closeSync(upd.fd); } catch {}
+  if (!upd.ready) fs.rmSync(upd.file, { force: true });
+  upd = null;
+}
+ipcMain.handle('update:info', () => ({ version: app.getVersion(), platform: process.platform, can: canSelfUpdate() }));
+ipcMain.handle('update:begin', (_e, u) => {
+  dropUpdate();
+  if (!u || u.platform !== process.platform || !/^\d+\.\d+\.\d+$/.test(u.version) || !/^[0-9a-f]{64}$/.test(u.sha256) || !Number.isSafeInteger(u.size)) throw new Error('bad update');
+  const file = path.join(app.getPath('temp'), `ChoopaChat-update-${u.version}${u.platform === 'win32' ? '.exe' : '.AppImage'}`);
+  upd = { u, file, fd: fs.openSync(file, 'w'), hash: crypto.createHash('sha256'), next: 0, got: 0, ready: false };
+});
+ipcMain.handle('update:chunk', (_e, i, data) => {
+  if (!upd || upd.fd === null || i !== upd.next) throw new Error('out of order');
+  const b = Buffer.from(data);
+  if (upd.got + b.length > upd.u.size) throw new Error('too big');
+  fs.writeSync(upd.fd, b);
+  upd.hash.update(b);
+  upd.got += b.length;
+  upd.next++;
+});
+ipcMain.handle('update:finish', (_e, serverPub) => {
+  if (!upd || upd.fd === null) return { ok: false, error: 'No update in progress.' };
+  fs.closeSync(upd.fd); upd.fd = null;
+  const { u } = upd;
+  let ok = upd.got === u.size && upd.hash.digest('hex') === u.sha256;
+  if (ok) {
+    try {
+      const pub = Buffer.from(String(serverPub), 'base64');
+      const b64u = (b) => b.toString('base64url');
+      const key = crypto.createPublicKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', x: b64u(pub.subarray(1, 33)), y: b64u(pub.subarray(33, 65)) } });
+      ok = pub.length === 65 && crypto.verify('sha256', Buffer.from(updateManifest(u)), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(String(u.sig), 'base64'));
+    } catch { ok = false; }
+  }
+  if (!ok) { dropUpdate(); return { ok: false, error: "The update didn't match what the host signed, so it wasn't installed." }; }
+  upd.ready = true;
+  return { ok: true, file: upd.file };
+});
+ipcMain.handle('update:install', () => {
+  if (!upd || !upd.ready || !canSelfUpdate() || process.env.CHOOPA_TEST_UPDATES) return false;
+  const { file } = upd;
+  if (process.platform === 'win32') {
+    // silent install over this one, then start the new version
+    spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    const target = process.env.APPIMAGE;
+    fs.copyFileSync(file, target + '.new');
+    fs.chmodSync(target + '.new', 0o755);
+    fs.renameSync(target + '.new', target);
+    fs.rmSync(file, { force: true });
+    app.relaunch({ execPath: target, args: process.argv.slice(1) });
+  }
+  quitting = true;
+  setTimeout(() => app.quit(), 300);
+  return true;
+});
+
+ipcMain.handle('win:show', () => showWindow());
+// Something needs the person's attention (a call, a join request, a message)
+ipcMain.handle('win:attention', (_e, { show } = {}) => {
+  if (!win) return;
+  if (show && (!win.isVisible() || win.isMinimized())) win.showInactive();
+  if (!win.isFocused()) win.flashFrame(true);
+});
+ipcMain.handle('win:badge', (_e, n) => {
+  n = Math.max(0, n | 0);
+  if (!TEST) try { app.setBadgeCount(n); } catch {}
+  if (tray) tray.setToolTip(n ? `Choopa Chat: ${n} unread` : 'Choopa Chat');
+});
+ipcMain.handle('app:prefs', (_e, p) => {
+  prefs = { ...prefs, ...p };
+  if ('autostart' in p) return setAutostart(p.autostart);
+  return { ok: true };
+});
+
+ipcMain.handle('sources:list', async () => {
+  const sources = await desktopCapturer.getSources({
+    types: ['screen', 'window'],
+    thumbnailSize: { width: 320, height: 180 },
+    fetchWindowIcons: false,
+  });
+  return sources.map((s) => ({
+    id: s.id,
+    name: s.name,
+    thumb: s.thumbnail && !s.thumbnail.isEmpty() ? s.thumbnail.toDataURL() : null,
+    isScreen: s.id.startsWith('screen:'),
+  }));
+});
+
+ipcMain.handle('share:select', (_e, sel) => {
+  pendingShare = sel;
+});
+
+// Right-click menu. The page says what to show; edit actions use Chromium's own
+// cut/copy/paste, everything else is either done here or handed back to the page.
+const MENU_ROLES = ['cut', 'copy', 'paste', 'selectAll'];
+ipcMain.on('menu', (e, { items, x, y } = {}) => {
+  if (!Array.isArray(items) || !items.length) return;
+  const wc = e.sender;
+  const tpl = items.slice(0, 20).map((it) => {
+    if (it.sep) return { type: 'separator' };
+    const base = { label: String(it.label || ''), enabled: it.enabled !== false };
+    if (MENU_ROLES.includes(it.role)) return { ...base, role: it.role };
+    return { ...base, click: () => {
+      if (typeof it.copyText === 'string') clipboard.writeText(it.copyText);
+      else if (it.copyImage) wc.copyImageAt(Math.round(x) || 0, Math.round(y) || 0);
+      else wc.send('menu-pick', String(it.id));
+    } };
+  });
+  Menu.buildFromTemplate(tpl).popup({ window: BrowserWindow.fromWebContents(wc) || undefined });
+});
+
+ipcMain.handle('linuxAudio:setup', () => linuxAudio.setup());
+ipcMain.handle('linuxAudio:activate', () => linuxAudio.activate());
+ipcMain.handle('linuxAudio:teardown', () => linuxAudio.teardown());
+
+function localAddresses() {
+  const out = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const a of list || []) {
+      if (a.family === 'IPv4' && !a.internal) out.push({ name, address: a.address });
+    }
+  }
+  return out;
+}
+
+module.exports = { setupSession, hostServer: () => server }; // hostServer: for the tests

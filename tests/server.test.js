@@ -1,0 +1,190 @@
+// Server on its own (plain Node, no Electron): approval, presence, calls,
+// ringing, relaying, direct messages and file transfer.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { startServer } = require('../src/server');
+const P = require('../src/proto');
+const { identity, connect } = require('./proto-client');
+
+let failed = 0;
+const check = (name, ok, d = '') => { if (!ok) failed++; console.log(`${ok ? '  ✓' : '  ✗'} ${name}${d ? `  (${d})` : ''}`); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  const port = 47990;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'choopa-srv-'));
+  const host = identity(), alex = identity(), jo = identity(), eve = identity();
+  let srv = await startServer({ port, dir, ownerPub: host.b64 });
+
+  console.log('STUN');
+  {
+    const dgram = require('dgram');
+    const c = dgram.createSocket('udp4');
+    await new Promise((r) => c.bind(0, '127.0.0.1', r));
+    const req = Buffer.alloc(20); req.writeUInt16BE(1, 0); req.writeUInt32BE(0x2112a442, 4); crypto.randomBytes(12).copy(req, 8);
+    const got = new Promise((r) => { c.once('message', r); setTimeout(() => r(null), 1500); });
+    c.send(req, port, '127.0.0.1');
+    const res = await got;
+    const mapped = res && [0, 1, 2, 3].map((i) => res[28 + i] ^ [0x21, 0x12, 0xa4, 0x42][i]).join('.') + ':' + (res.readUInt16BE(26) ^ 0x2112);
+    check('Server answers STUN on the same port (UDP)', !!res && res.readUInt16BE(0) === 0x0101 && res.subarray(8, 20).equals(req.subarray(8, 20)) && mapped === `127.0.0.1:${c.address().port}`, mapped);
+    c.close();
+  }
+
+  console.log('Joining');
+  const bad = await connect(port, eve, 'Eve', { badProof: true });
+  await sleep(150);
+  check('Wrong key proof is refused', bad.closed === 4003);
+
+  let h = await connect(port, host, 'Hostie');
+  check('Host gets straight in', !!(await h.wait('welcome', (m) => m.you.owner)));
+  const a = await connect(port, alex, 'Alex');
+  const pend = await a.wait('pending');
+  check('Unknown person waits for approval', !!pend);
+  const adm = await h.wait('admin', (m) => m.requests.length === 1);
+  check('Host sees the request with the same code', adm && adm.requests[0].name === 'Alex' && adm.requests[0].code === pend.code, pend && pend.code);
+  check('Code matches both keys', pend.code === P.codeOf(alex.pub, a.serverPub));
+  a.send({ t: 'roster' }); a.send({ t: 'dm', to: host.id, mid: 'ab'.repeat(8), iv: 'x', ct: 'y' });
+  await sleep(100);
+  check('Pending person can\'t do anything', !a.has('dm') && !a.has('roster'));
+  h.send({ t: 'approve', id: alex.id, allow: true });
+  const w = await a.wait('welcome');
+  check('Approved person is let in', !!w && w.you.id === alex.id);
+  check('Roster shows both online', w && w.users.filter((u) => u.online).length === 2);
+
+  const e = await connect(port, eve, 'Eve');
+  await e.wait('pending');
+  h.send({ t: 'approve', id: eve.id, allow: false });
+  await sleep(200);
+  check('Denied person is disconnected', e.closed === 4005);
+  const e2 = await connect(port, eve, 'Eve');
+  await sleep(200);
+  check('…and stays blocked', e2.closed === 4005 && e2.has('blocked'));
+
+  const pic = 'data:image/png;base64,iVBORw0KGgo=';
+  const j = await connect(port, jo, 'Jo', { avatar: pic });
+  await j.wait('pending');
+  h.send({ t: 'approve', id: jo.id, allow: true });
+  await j.wait('welcome');
+  await sleep(150);
+  const iRoster = h.msgs.findIndex((m) => m.t === 'roster' && m.users.some((u) => u.id === jo.id));
+  const iAvatar = h.msgs.findIndex((m) => m.t === 'avatar' && m.id === jo.id);
+  check('A newcomer\'s picture arrives after the list that introduces them', iRoster >= 0 && iAvatar > iRoster && h.msgs[iAvatar].d === pic, `${iRoster} < ${iAvatar}`);
+
+  console.log('Calls');
+  a.send({ t: 'call', to: eve.id });
+  check('Calling someone who isn\'t a member is answered', !!(await a.wait('ring-end', (m) => m.to === eve.id && m.why === 'offline')));
+  check('…and starts no call', !a.has('joined'));
+  a.send({ t: 'call', to: jo.id });
+  const joined = await a.wait('joined');
+  check('Calling starts a call', !!joined && joined.peers.length === 0);
+  const rg = await j.wait('ring');
+  check('Callee rings', !!rg && rg.from === alex.id);
+  const r1 = await h.wait('roster', (m) => m.calls.length === 1 && m.calls[0].ringing.includes(jo.id));
+  check('Everyone sees who is ringing', !!r1);
+  j.send({ t: 'answer', call: rg.call, accept: true });
+  const jj = await j.wait('joined');
+  check('Answering joins the call', jj && jj.peers[0] === alex.id);
+  check('Caller told about the new peer', !!(await a.wait('peer-joined', (m) => m.id === jo.id)));
+  j.send({ t: 'relay', to: alex.id, data: { k: 'sdp', d: 'x' } });
+  check('Signaling relayed within a call', !!(await a.wait('relay', (m) => m.from === jo.id && m.data.d === 'x')));
+  h.send({ t: 'relay', to: alex.id, data: { k: 'sdp', d: 'sneaky' } });
+  await sleep(150);
+  check('…but not from outside the call', !a.has('relay', (m) => m.data.d === 'sneaky'));
+
+  a.send({ t: 'call', to: host.id });
+  const hr = await h.wait('ring');
+  h.send({ t: 'answer', call: hr.call, accept: false });
+  check('Declining tells the caller', !!(await a.wait('ring-end', (m) => m.why === 'declined' && m.to === host.id)));
+  h.send({ t: 'join', call: hr.call });
+  check('Anyone can join an ongoing call', (await h.wait('joined'))?.peers.length === 2);
+  h.send({ t: 'leave' });
+  check('Leaving is announced', !!(await a.wait('peer-left', (m) => m.id === host.id)));
+  a.send({ t: 'leave' }); j.send({ t: 'leave' });
+  await sleep(100);
+  check('Empty call disappears', (await h.wait('roster', (m) => m.calls.length === 0)) !== null);
+
+  console.log('Missed calls');
+  check('A declined call isn\'t logged as missed', !h.has('dm', (m) => m.m.call));
+  a.send({ t: 'call', to: host.id });
+  await h.wait('ring');
+  a.send({ t: 'leave' }); // caller gives up before an answer
+  const mc = await h.wait('dm', (m) => m.m.call === 'missed');
+  check('Unanswered call is logged in the conversation', mc && mc.m.from === alex.id && mc.m.to === host.id);
+  check('…the caller gets the entry too', !!(await a.wait('dm', (m) => m.m.call === 'missed')));
+  h.ws.close(); await sleep(150);
+  a.send({ t: 'call', to: host.id }); // host offline now
+  await a.wait('ring-end', (m) => m.why === 'offline' && m.to === host.id);
+  await sleep(100);
+  h = await connect(port, host, 'Hostie');
+  const hw = await h.wait('welcome');
+  check('Missed calls (also while offline) are listed on reconnect', hw && hw.missed[alex.id] && hw.missed[alex.id].n === 2, JSON.stringify(hw && hw.missed));
+  check('…and count as unread', hw && hw.unread[alex.id] === 2);
+  h.send({ t: 'read', with: alex.id, ts: Date.now() + 1000 });
+  await sleep(100);
+  const h2 = await connect(port, host, 'Hostie');
+  const hw2 = await h2.wait('welcome');
+  check('Reading the conversation clears them', hw2 && !hw2.missed[alex.id]);
+  h = h2;
+
+  console.log('Direct messages');
+  a.send({ t: 'dm', to: jo.id, mid: '0123456789abcdef', iv: 'aXY=', ct: 'Y2lwaGVy' });
+  const d1 = await j.wait('dm');
+  check('DM delivered', d1 && d1.m.from === alex.id && d1.m.ct === 'Y2lwaGVy');
+  check('Sender gets the stored copy', !!(await a.wait('dm', (m) => m.m.mid === '0123456789abcdef')));
+  j.ws.close(); await sleep(150);
+  a.send({ t: 'dm', to: jo.id, mid: '0123456789abcde0', iv: 'aXY=', ct: 'b2ZmbGluZQ==' });
+  await sleep(100);
+  const j2 = await connect(port, jo, 'Jo');
+  const w2 = await j2.wait('welcome');
+  check('Offline person sees unread count', w2 && w2.unread[alex.id] === 2, JSON.stringify(w2 && w2.unread));
+  j2.send({ t: 'history', with: alex.id, limit: 50 });
+  const hist = await j2.wait('history');
+  check('History has both messages', hist && hist.msgs.length === 2);
+  j2.send({ t: 'read', with: alex.id, ts: hist.msgs[1].ts });
+
+  console.log('Files');
+  const data = crypto.randomBytes(P.CHUNK + 5000);
+  const fid = crypto.randomBytes(16).toString('hex');
+  const n = Math.ceil(data.length / P.CHUNK);
+  for (let i = 0; i < n; i++) {
+    const pt = data.subarray(i * P.CHUNK, (i + 1) * P.CHUNK);
+    a.send({ t: 'up', fid, i, n, size: data.length }, Buffer.concat([pt, Buffer.alloc(16)])); // (server only checks sizes)
+  }
+  check('Upload completes', !!(await a.wait('up-done', (m) => m.fid === fid)));
+  j2.send({ t: 'get', fid });
+  check('Can\'t download a file nobody shared with you', !!(await j2.wait('get-fail')));
+  a.send({ t: 'dm', to: jo.id, mid: '0123456789abcde1', iv: 'aXY=', ct: 'Zg==', fid });
+  await j2.wait('dm');
+  j2.send({ t: 'get', fid });
+  const chunks = [];
+  for (let i = 0; i < n; i++) chunks.push(await j2.wait('chunk', (m) => m.fid === fid && m.i === i));
+  const got = Buffer.concat(chunks.map((c) => c && c._bin ? c._bin.subarray(0, c._bin.length - 16) : Buffer.alloc(0)));
+  check('Recipient downloads it intact', got.equals(data), `${got.length}/${data.length} bytes`);
+  a.send({ t: 'up', fid: crypto.randomBytes(16).toString('hex'), i: 0, n: 401, size: 401 * P.CHUNK }, Buffer.alloc(P.CHUNK + 16));
+  check('Files over 100 MB refused', !!(await a.wait('up-fail')));
+
+  console.log('Host tools');
+  h.send({ t: 'remove', id: jo.id });
+  await sleep(200);
+  check('Removed person is disconnected', j2.closed === 4006);
+  const j3 = await connect(port, jo, 'Jo');
+  check('…and has to ask again', !!(await j3.wait('pending')));
+  const a2 = await connect(port, alex, 'Alex');
+  await a2.wait('welcome'); await sleep(100);
+  check('Opening a second copy replaces the first', a.closed === 4009);
+
+  srv.close();
+  await sleep(600);
+  srv = await startServer({ port, dir, ownerPub: host.b64 });
+  const a3 = await connect(port, alex, 'Alex');
+  const w3 = await a3.wait('welcome');
+  check('Members and messages survive a restart', !!w3 && w3.users.some((u) => u.id === host.id));
+  a3.send({ t: 'history', with: jo.id });
+  const h3 = await a3.wait('history');
+  check('…history too', h3 && h3.msgs.length === 3, h3 && h3.msgs.length);
+  srv.close();
+  console.log(`\n${failed ? failed + ' failed' : 'all passed'}`);
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

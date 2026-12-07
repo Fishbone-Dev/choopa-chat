@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' ws: wss: blob:">
+  <title>Choopa Chat</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============ FIRST RUN ============ -->
+<section id="setup" class="view">
+  <div class="glow"></div>
+  <div class="home-card">
+    <div class="brand"><img class="logo" src="logo.png" alt="">Choopa Chat</div>
+    <p class="sub">Calls, messages &amp; screen sharing, just for us.</p>
+
+    <div class="field">
+      <span>You</span>
+      <div class="me-row">
+        <button type="button" class="avatar-pick" title="Choose a picture">
+          <div class="avatar"></div>
+          <span class="avatar-edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></span>
+        </button>
+        <input id="setup-name" maxlength="32" placeholder="Your name" autocomplete="off">
+      </div>
+      <button type="button" class="link avatar-remove hidden">Remove picture</button>
+    </div>
+
+    <label class="field hidden" id="setup-server-row">
+      <span>Server address</span>
+      <input id="setup-server" placeholder="name.duckdns.org" autocomplete="off">
+    </label>
+    <label class="switch"><input id="setup-host" type="checkbox"><i></i> This PC is the server (I'm the host)</label>
+
+    <button id="setup-go" class="primary big">Continue</button>
+    <p id="setup-error" class="error"></p>
+  </div>
+</section>
+
+<!-- ============ MAIN ============ -->
+<section id="main" class="view">
+  <div id="nav-edge" class="edge"></div>
+  <aside id="nav" class="panel">
+    <div class="nav-head"><img class="mini-logo" src="logo.png" alt="">Choopa Chat<span class="grow"></span><button id="nav-pin" class="icon-btn pin-btn"></button></div>
+    <div id="banner" class="banner hidden"></div>
+    <div id="update-bar" class="banner update hidden"></div>
+    <div id="requests" class="requests hidden"></div>
+    <div id="missed" class="hidden"></div>
+
+    <div id="callbox" class="callbox hidden">
+      <div id="callbox-head" class="callbox-head">
+        <span class="live-dot"></span>
+        <span class="cb-title">Voice call <span id="count" class="count"></span></span>
+        <span class="grow"></span>
+        <button id="callbox-open" class="ghost small">Open</button>
+        <button id="callbox-leave" class="cb-leave" title="Leave call"></button>
+      </div>
+      <ul id="people"></ul>
+    </div>
+
+    <div class="nav-title">Friends</div>
+    <ul id="friends"></ul>
+    <div id="friends-empty" class="friends-empty hidden"></div>
+
+    <div id="me-bar">
+      <div class="av-wrap"><div class="avatar"></div><span class="dot"></span></div>
+      <div class="fmeta"><div class="me-name"></div><div class="me-status"></div></div>
+      <button id="me-mic" class="mebtn" title="Mute (Ctrl+Shift+M)"></button>
+      <button id="me-deafen" class="mebtn" title="Deafen (Ctrl+Shift+D)"></button>
+      <button id="me-settings" class="mebtn" title="Settings"></button>
+    </div>
+  </aside>
+
+  <div id="center">
+    <!-- nothing selected -->
+    <div id="pane-empty" class="pane panel">
+      <div class="empty-inner">
+        <img class="logo" src="logo.png" alt="">
+        <h2>Hey!</h2>
+        <p>Pick a friend on the left to message them, or press the phone to call.</p>
+      </div>
+    </div>
+
+    <!-- direct messages -->
+    <div id="pane-dm" class="pane panel">
+      <div id="dm-head" class="dm-head">
+        <div class="av-wrap"><div class="avatar"></div><span class="dot"></span></div>
+        <div class="fmeta"><div class="dm-name"></div><div class="dm-status"></div></div>
+        <span class="grow"></span>
+        <div id="dm-call"></div>
+      </div>
+      <div id="dm-messages" class="messages"></div>
+      <form id="dm-form" class="composer">
+        <button type="button" class="attach-btn cbtn" title="Send a picture, video or file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+        <input type="file" multiple hidden>
+        <textarea id="dm-input" rows="1" maxlength="4000" placeholder="Message…" autocomplete="off"></textarea>
+        <button type="button" class="emoji-btn cbtn" title="Emoji"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg></button>
+        <button type="submit" class="send" title="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+      </form>
+      <div class="drop-hint">Drop to send</div>
+    </div>
+
+    <!-- call -->
+    <div id="call" class="pane">
+      <main id="stage-wrap" class="panel">
+        <div id="bubbles" class="bubbles hidden"></div>
+        <div id="stage"></div>
+        <div id="controls">
+          <button id="btn-mic" class="ctl" title="Mute (Ctrl+Shift+M)"></button>
+          <button id="btn-deafen" class="ctl" title="Deafen (Ctrl+Shift+D)"></button>
+          <span class="sep"></span>
+          <button id="btn-share" class="ctl wide" title="Share screen"></button>
+          <span class="sep"></span>
+          <button id="btn-chat" class="ctl" title="Chat"><span id="chat-badge" class="badge hidden"></span></button>
+          <button id="btn-settings" class="ctl" title="Settings"></button>
+          <span class="sep"></span>
+          <button id="btn-leave" class="ctl danger" title="Leave call"></button>
+        </div>
+      </main>
+
+      <div id="chat-edge" class="edge"></div>
+      <aside id="chat" class="panel">
+        <div class="panel-head">
+          <div class="room-title">Call chat</div>
+          <button id="chat-close" class="icon-btn pin-btn"></button>
+        </div>
+        <div id="messages" class="messages"></div>
+        <form id="chat-form" class="composer">
+          <button type="button" class="attach-btn cbtn" title="Send a picture, video or file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+          <input type="file" multiple hidden>
+          <textarea id="chat-input" rows="1" maxlength="4000" placeholder="Message…" autocomplete="off"></textarea>
+          <button type="button" class="emoji-btn cbtn" title="Emoji"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg></button>
+          <button type="submit" class="send" title="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+        </form>
+        <div class="drop-hint">Drop to send</div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- ============ INCOMING CALL ============ -->
+<div id="ring" class="ring hidden">
+  <div class="avatar"></div>
+  <div class="ring-text"><b></b><span class="ring-sub"></span></div>
+  <button id="ring-no" class="ring-btn no" title="Decline"></button>
+  <button id="ring-yes" class="ring-btn yes" title="Answer"></button>
+</div>
+
+<!-- ============ JOIN REQUEST (host) ============ -->
+<div id="approve" class="modal hidden" data-sticky="1">
+  <div class="modal-card narrow-card approve-card">
+    <div class="avatar"></div>
+    <h2><span class="ap-name"></span> wants to join</h2>
+    <p class="hint2">Their screen shows a code. If it's really them, it matches this one:</p>
+    <div class="ap-code"></div>
+    <p class="ap-more hint2"></p>
+    <div class="modal-foot">
+      <button class="ghost" data-close>Later</button>
+      <span class="grow"></span>
+      <button id="ap-deny" class="danger-btn">Deny</button>
+      <button id="ap-allow" class="primary">Let them in</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SCREEN PICKER ============ -->
+<div id="picker" class="modal hidden">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2>Share your screen</h2>
+      <button class="icon-btn" data-close>&times;</button>
+    </div>
+    <div class="seg-control narrow" id="picker-tabs">
+      <button class="tab active" data-kind="screen">Screens</button>
+      <button class="tab" data-kind="window">Windows</button>
+    </div>
+    <div id="sources" class="sources"></div>
+    <div class="modal-foot">
+      <label class="switch"><input id="share-audio" type="checkbox" checked><i></i> Share audio</label>
+      <select id="share-quality">
+        <option value="720p30">720p · 30fps</option>
+        <option value="1080p30">1080p · 30fps</option>
+        <option value="1080p60">1080p · 60fps</option>
+        <option value="1440p60">1440p · 60fps</option>
+      </select>
+      <span class="grow"></span>
+      <button class="ghost" data-close>Cancel</button>
+      <button id="btn-share-go" class="primary" disabled>Go live</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ SETTINGS ============ -->
+<div id="settings" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Settings</h2>
+      <button class="icon-btn" data-close>&times;</button>
+    </div>
+    <div class="set-group-title">Profile</div>
+    <div class="profile-row">
+      <button type="button" class="avatar-pick big-pick" title="Choose a picture">
+        <div class="avatar"></div>
+        <span class="avatar-edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></span>
+      </button>
+      <div class="profile-text">
+        <input id="set-name" maxlength="32" placeholder="Your name" autocomplete="off">
+        <div class="profile-btns">
+          <button type="button" class="avatar-pick-btn">Choose picture…</button>
+          <button type="button" class="ghost avatar-remove hidden">Remove</button>
+        </div>
+      </div>
+    </div>
+    <div class="set-group-title">Devices</div>
+    <label class="field"><span>Microphone</span><select id="set-mic"></select></label>
+    <label class="field"><span>Speakers / headphones</span><select id="set-out"></select></label>
+    <div class="set-group-title">Voice</div>
+    <div class="field">
+      <span>Noise suppression</span>
+      <div class="seg-control" id="set-ns">
+        <button class="tab" data-ns="off" title="No filtering">Off</button>
+        <button class="tab" data-ns="standard" title="Built-in filter. Light on CPU">Standard</button>
+        <button class="tab" data-ns="strong" title="RNNoise AI filter. Removes keyboards, fans, hum">Strong</button>
+        <button class="tab" data-ns="max" title="GTCRN AI filter. Most aggressive, uses more CPU">Max</button>
+      </div>
+    </div>
+    <div class="field">
+      <span>Input floor <em id="floor-val">Off</em></span>
+      <div class="floor">
+        <div class="meter"><div id="mic-meter"></div></div>
+        <div id="floor-mark" class="floor-mark hidden"></div>
+        <input id="set-floor" type="range" min="-100" max="0" step="1" value="-100">
+      </div>
+      <small class="hint2">Anything quieter than the line isn't sent. Talk normally and drag it just under the green bar. All the way left turns it off. (The meter moves while you're in a call.)</small>
+    </div>
+    <label class="switch"><input id="set-agc" type="checkbox" checked><i></i> Automatic gain (levels your volume)</label>
+    <div class="set-group-title">App</div>
+    <label class="switch"><input id="set-sounds" type="checkbox" checked><i></i> Join, leave and message sounds</label>
+    <label class="switch"><input id="set-tray" type="checkbox" checked><i></i> Keep running in the tray when the window is closed</label>
+    <label class="switch"><input id="set-autostart" type="checkbox"><i></i> Start with my computer</label>
+
+    <div class="set-group-title">Connection</div>
+    <label class="switch"><input id="set-hosting" type="checkbox"><i></i> This PC is the server (I'm the host)</label>
+    <div id="server-fields">
+      <label class="field"><span>Server address</span>
+        <div class="inline"><input id="set-server" autocomplete="off"><button id="server-apply">Connect</button></div>
+      </label>
+      <small id="server-hint" class="hint2"></small>
+    </div>
+    <div id="host-fields" class="hidden">
+      <label class="field"><span>Port</span><input id="set-port" type="number" min="1024" max="65535"></label>
+      <label class="field"><span>DuckDNS domain</span><input id="set-dd-domain" placeholder="choopa.duckdns.org" autocomplete="off"></label>
+      <label class="field"><span>DuckDNS token</span><input id="set-dd-token" type="password" placeholder="from duckdns.org, after signing in" autocomplete="off"></label>
+      <div class="inline-end"><button id="host-apply">Save and restart server</button></div>
+      <pre id="host-status" class="host-status"></pre>
+      <div class="update-host">
+        <div class="mm"><div class="mn">App updates</div><small id="update-status" class="hint2"></small></div>
+        <button id="update-publish" title="Pick a newly built ChoopaChat-Setup-….exe (or .AppImage); everyone gets an Update button">Send out a new version…</button>
+      </div>
+    </div>
+
+    <div id="members-group" class="hidden">
+      <div class="set-group-title">Friends</div>
+      <div id="members"></div>
+    </div>
+    <div class="modal-foot"><span class="grow"></span><button class="primary" data-close>Done</button></div>
+  </div>
+</div>
+
+<!-- ============ IMAGE VIEWER ============ -->
+<div id="lightbox" class="lightbox hidden"><img alt=""></div>
+
+<div id="toasts"></div>
+<input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
+
+<script src="app.js"></script>
+<script src="net.js"></script>
+<script src="emoji.js"></script>
+<script src="chat.js"></script>
+<script src="social.js"></script>
+</body>
+</html>

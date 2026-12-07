@@ -1,0 +1,689 @@
+'use strict';
+/* Messages: direct messages, the in-call chat, and attachments.
+ *
+ * Direct messages are end-to-end encrypted between the two people: the key comes
+ * from ECDH between their identity keys, so the host's server stores them but
+ * can't read them. The in-call chat isn't stored anywhere.
+ * Attachments (images, GIFs, video, any file up to 100 MB) are encrypted with a
+ * random key, uploaded to the server in chunks, and the key travels inside the
+ * message. Downloaded files are cached in IndexedDB.
+ */
+
+const MAX_FILE = 100 * 1024 * 1024;
+const AUTO_LOAD = 30 * 1024 * 1024; // bigger videos wait for a click
+const IMAGE_TYPES = /^image\/(png|jpeg|gif|webp|avif|bmp)$/;
+const VIDEO_TYPES = /^video\/(mp4|webm|ogg|quicktime|x-matroska)$/;
+const fmtSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
+const kindOf = (mime) => (IMAGE_TYPES.test(mime) ? 'image' : VIDEO_TYPES.test(mime) ? 'video' : 'file');
+
+// ---------------------------------------------------------------- file cache (IndexedDB)
+const FileCache = {
+  db: null,
+  open() {
+    if (this.db) return this.db;
+    this.db = new Promise((resolve) => {
+      const r = indexedDB.open('choopa-files', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('files');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => resolve(null);
+    });
+    return this.db;
+  },
+  async get(fid) {
+    const db = await this.open();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      const r = db.transaction('files').objectStore('files').get(fid);
+      r.onsuccess = () => resolve(r.result ? r.result.blob : null);
+      r.onerror = () => resolve(null);
+    });
+  },
+  async put(fid, blob) {
+    const db = await this.open();
+    if (!db || blob.size > 60 * 1024 * 1024) return;
+    db.transaction('files', 'readwrite').objectStore('files').put({ blob, at: Date.now() }, fid);
+  },
+  async del(fid) {
+    const db = await this.open();
+    if (db) db.transaction('files', 'readwrite').objectStore('files').delete(fid);
+  },
+};
+
+// ---------------------------------------------------------------- upload / download
+const Files = {
+  uploads: new Map(),   // fid -> { resolve, reject }
+  downloads: new Map(), // fid -> { key, n, parts, got, resolve, reject, progress }
+  urls: new Map(),      // fid -> Promise<object URL>
+
+  async upload(file, onProgress) {
+    if (file.size > MAX_FILE) throw new Error(`${file.name} is bigger than 100 MB.`);
+    if (!file.size) throw new Error(`${file.name} is empty.`);
+    const fid = randHex(16);
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const key = await subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt']);
+    const n = Math.ceil(file.size / CHUNK);
+    let failed = null; // set as soon as the server refuses, so we stop sending
+    const done = new Promise((resolve, reject) => this.uploads.set(fid, { resolve, reject: (e) => { failed = e; reject(e); } }));
+    done.catch(() => {});
+    try {
+      for (let i = 0; i < n; i++) {
+        if (failed) throw failed;
+        const pt = await file.slice(i * CHUNK, (i + 1) * CHUNK).arrayBuffer();
+        const ct = await subtle.encrypt({ name: 'AES-GCM', iv: ivFor(i) }, key, pt);
+        await Net.drain();
+        if (!(await Net.send({ t: 'up', fid, i, n, size: file.size }, ct))) throw new Error('Lost the connection while sending.');
+        onProgress && onProgress((i + 1) / n);
+      }
+      await Promise.race([done, sleep(120000).then(() => { throw new Error('The server didn\'t confirm the upload.'); })]);
+    } finally { this.uploads.delete(fid); }
+    this.urls.set(fid, Promise.resolve(URL.createObjectURL(file)));
+    FileCache.put(fid, file);
+    const meta = { fid, key: b64(raw), n, size: file.size, name: String(file.name || 'file').slice(0, 200), mime: file.type || 'application/octet-stream' };
+    if (kindOf(meta.mime) === 'image') {
+      try { const bmp = await createImageBitmap(file); meta.w = bmp.width; meta.h = bmp.height; bmp.close(); } catch {}
+    }
+    return meta;
+  },
+
+  // Object URL for an attachment, downloading (and caching) it if needed
+  get(meta, onProgress) {
+    if (this.urls.has(meta.fid)) return this.urls.get(meta.fid);
+    const p = (async () => {
+      const cached = await FileCache.get(meta.fid);
+      if (cached) return URL.createObjectURL(cached);
+      const key = await subtle.importKey('raw', unb64(meta.key), 'AES-GCM', false, ['decrypt']);
+      const blob = await new Promise((resolve, reject) => {
+        this.downloads.set(meta.fid, { key, n: meta.n, parts: new Array(meta.n), got: 0, resolve, reject, progress: onProgress, mime: meta.mime });
+        Net.send({ t: 'get', fid: meta.fid }).then((ok) => { if (!ok) { this.downloads.delete(meta.fid); reject(new Error('offline')); } });
+      });
+      FileCache.put(meta.fid, blob);
+      return URL.createObjectURL(blob);
+    })();
+    this.urls.set(meta.fid, p);
+    p.catch(() => this.urls.delete(meta.fid)); // allow a retry later
+    return p;
+  },
+
+  async onMsg(m, bin) {
+    if (m.t === 'up-done' || m.t === 'up-fail') {
+      const u = this.uploads.get(m.fid);
+      if (!u) return;
+      if (m.t === 'up-done') u.resolve(); else u.reject(new Error(m.error && m.error.length > 12 ? m.error : 'The server refused the file.'));
+    } else if (m.t === 'chunk') {
+      const d = this.downloads.get(m.fid);
+      if (!d || d.parts[m.i]) return;
+      try { d.parts[m.i] = await subtle.decrypt({ name: 'AES-GCM', iv: ivFor(m.i) }, d.key, bin); }
+      catch { this.downloads.delete(m.fid); return d.reject(new Error('corrupt')); }
+      d.got++;
+      d.progress && d.progress(d.got / d.n);
+      if (d.got === d.n) { this.downloads.delete(m.fid); d.resolve(new Blob(d.parts, { type: d.mime })); }
+    } else if (m.t === 'get-fail') {
+      const d = this.downloads.get(m.fid);
+      if (d) { this.downloads.delete(m.fid); d.reject(new Error('unavailable')); }
+    }
+  },
+
+  // The message it belonged to was deleted
+  forget(meta) {
+    if (!meta || !meta.fid) return;
+    this.urls.delete(meta.fid);
+    FileCache.del(meta.fid);
+  },
+
+  // Connection dropped: in-flight transfers can't finish
+  failAll() {
+    for (const d of this.downloads.values()) d.reject(new Error('offline'));
+    this.downloads.clear();
+    for (const u of this.uploads.values()) u.reject(new Error('Lost the connection while sending.'));
+  },
+};
+
+// ---------------------------------------------------------------- message rendering
+function linkify(el, text) {
+  const parts = text.split(/(https?:\/\/[^\s<]+)/g);
+  for (const part of parts) {
+    if (/^https?:\/\//.test(part)) {
+      const a = document.createElement('a');
+      a.href = part; a.textContent = part; a.target = '_blank'; a.rel = 'noreferrer';
+      el.appendChild(a);
+    } else el.appendChild(document.createTextNode(part));
+  }
+}
+
+function attachmentEl(file, { localUrl } = {}) {
+  const box = document.createElement('div');
+  const kind = kindOf(file.mime);
+  box.className = 'att att-' + kind;
+  const load = (el, onUrl) => {
+    const prog = document.createElement('div');
+    prog.className = 'att-progress';
+    el.appendChild(prog);
+    const src = localUrl ? Promise.resolve(localUrl) : file.fid ? Files.get(file, (p) => { prog.style.width = Math.round(p * 100) + '%'; }) : null;
+    if (!src) return;
+    src.then((url) => { prog.remove(); onUrl(url); })
+      .catch(() => { prog.remove(); el.classList.add('att-missing'); el.title = 'This file is no longer available.'; });
+  };
+  if (kind === 'image') {
+    const img = document.createElement('img');
+    img.alt = file.name || '';
+    img.draggable = false;
+    if (file.w && file.h) {
+      const scale = Math.min(1, 360 / file.w, 280 / file.h);
+      box.style.width = Math.max(48, Math.round(file.w * scale)) + 'px';
+      box.style.aspectRatio = `${file.w} / ${file.h}`;
+    }
+    box.appendChild(img);
+    load(box, (url) => { img.src = url; box.classList.add('ready'); });
+    img.onclick = () => img.src && openLightbox(img.src);
+  } else if (kind === 'video') {
+    const startVideo = () => {
+      box.innerHTML = '';
+      const v = document.createElement('video');
+      v.controls = true; v.preload = 'metadata'; v.playsInline = true;
+      box.appendChild(v);
+      load(box, (url) => { v.src = url; box.classList.add('ready'); });
+    };
+    if (localUrl || file.size <= AUTO_LOAD) startVideo();
+    else {
+      box.innerHTML = `<button class="att-play">${I.play}<span>Play video · ${fmtSize(file.size)}</span></button>`;
+      box.querySelector('button').onclick = startVideo;
+    }
+  } else {
+    box.innerHTML = `<div class="att-icon">${I.file}</div><div class="att-meta"><div class="att-name"></div><div class="att-size">${fmtSize(file.size || 0)}</div></div><button class="att-save" title="Save">${I.download}</button>`;
+    box.querySelector('.att-name').textContent = file.name || 'file';
+    box.querySelector('.att-save').onclick = async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      await saveAttachment(file, localUrl);
+      b.disabled = false;
+    };
+  }
+  return box;
+}
+
+function dayLabel(ts) {
+  const d = new Date(ts), now = new Date();
+  const same = (a, b) => a.toDateString() === b.toDateString();
+  if (same(d, now)) return 'Today';
+  if (same(d, new Date(Date.now() - 86400000))) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+}
+
+// One message bubble. m = { from, ts, text, file, pending, progress, localUrl }
+const msgData = new WeakMap(); // bubble -> its message, for the right-click menu
+function msgEl(m, prev) {
+  const mine = m.from === S.me.id || m.from === 'me';
+  const name = mine ? S.me.name : userName(m.from);
+  const cont = prev && prev.from === m.from && m.ts - prev.ts < 5 * 60 * 1000 && !prev.system;
+  const d = document.createElement('div');
+  d.className = 'msg' + (mine ? ' mine' : '') + (cont ? ' cont' : '') + (m.pending ? ' pending' : '');
+  if (m.mid) d.dataset.mid = m.mid;
+  d.dataset.from = mine ? S.me.id : m.from;
+  msgData.set(d, m);
+  const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  d.innerHTML = `<div class="meta"><b></b>${time}</div>`;
+  d.querySelector('b').textContent = name;
+  d.querySelector('b').style.color = colorFor(name);
+  if (m.text) {
+    const body = document.createElement('div');
+    body.className = 'body' + (Emoji.isJumbo(m.text) ? ' jumbo' : '');
+    linkify(body, String(m.text).slice(0, 4000));
+    d.appendChild(body);
+  }
+  if (m.file) {
+    d.appendChild(attachmentEl(m.file, { localUrl: m.localUrl }));
+    if (m.pending) {
+      const p = document.createElement('div');
+      p.className = 'up-progress';
+      p.innerHTML = '<i></i>';
+      p.firstChild.style.width = Math.round((m.progress || 0) * 100) + '%';
+      d.appendChild(p);
+    }
+  }
+  return d;
+}
+
+function scrolledToBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 60; }
+
+// ---------------------------------------------------------------- call chat
+const callChat = { last: null };
+function addCallChat(from, data) {
+  const box = $('#messages');
+  const atBottom = scrolledToBottom(box);
+  const local = from === 'me'; // only our own messages carry local-only fields
+  const m = { from, ts: Number(data.ts) || Date.now(), text: typeof data.text === 'string' ? data.text : '', file: validFile(data.file) };
+  if (local) Object.assign(m, { localUrl: data.localUrl, pending: data.pending, progress: data.progress, mid: data.mid });
+  else if (typeof data.mid === 'string' && /^[0-9a-f]{16}$/.test(data.mid)) m.mid = data.mid;
+  if (!m.text && !m.file) return;
+  const el = msgEl(m, callChat.last);
+  const old = local && m.mid && box.querySelector(`.msg.mine[data-mid="${m.mid}"]`);
+  if (old) old.replaceWith(el); else { box.appendChild(el); callChat.last = m; }
+  if (atBottom || from === 'me' || from === S.me.id) box.scrollTop = box.scrollHeight;
+  if (from !== 'me' && from !== S.me.id) {
+    if (!S.chatOpen || !document.hasFocus() || S.view !== 'call') { S.unread += S.chatOpen && S.view === 'call' ? 0 : 1; renderControls(); }
+    sound('msg');
+  }
+}
+function sysMsg(text) {
+  const d = document.createElement('div');
+  d.className = 'msg system';
+  callChat.last = { system: true };
+  d.textContent = text;
+  $('#messages').appendChild(d);
+  $('#messages').scrollTop = $('#messages').scrollHeight;
+}
+function sendCallText(text) {
+  const ts = Date.now(), mid = randHex(8);
+  broadcast({ k: 'chat', mid, text, ts });
+  addCallChat('me', { mid, text, ts });
+}
+// Take a bubble out, and keep the name header on the message that followed it
+function removeMsgEl(el) {
+  const prev = el.previousElementSibling, next = el.nextElementSibling;
+  el.remove();
+  if (next && next.classList.contains('cont') && !(prev && prev.matches('.msg:not(.system)') && prev.dataset.from === next.dataset.from)) next.classList.remove('cont');
+}
+function deleteCallMsg(el) {
+  const m = msgData.get(el);
+  if (!m || !m.mid) return;
+  broadcast({ k: 'chat-del', mid: m.mid });
+  if (m.file && m.file.fid) Net.send({ t: 'file-del', fid: m.file.fid });
+  if (!el.nextElementSibling) callChat.last = null;
+  removeMsgEl(el);
+}
+function onCallChatDel(from, mid) {
+  if (typeof mid !== 'string' || !/^[0-9a-f]{16}$/.test(mid)) return;
+  const el = $(`#messages .msg[data-mid="${mid}"][data-from="${from}"]`);
+  if (!el) return;
+  Files.forget((msgData.get(el) || {}).file);
+  if (!el.nextElementSibling) callChat.last = null;
+  removeMsgEl(el);
+}
+async function sendCallFiles(files) {
+  for (const f of files) {
+    const mid = randHex(8);
+    const local = { mid, ts: Date.now(), file: { name: f.name, mime: f.type, size: f.size }, localUrl: URL.createObjectURL(f), pending: true, progress: 0 };
+    addCallChat('me', local);
+    try {
+      const file = await Files.upload(f, (p) => { const bar = $(`#messages .msg[data-mid="${mid}"] .up-progress i`); if (bar) bar.style.width = Math.round(p * 100) + '%'; });
+      const ts = Date.now();
+      broadcast({ k: 'chat', mid, text: '', ts, file });
+      addCallChat('me', { mid, ts, file, localUrl: local.localUrl });
+    } catch (e) {
+      $(`#messages .msg[data-mid="${mid}"]`)?.remove();
+      toast(e.message || "Couldn't send that file.", true);
+    }
+  }
+}
+
+// Only accept attachment descriptions that look right
+function validFile(f) {
+  if (!f || typeof f !== 'object') return null;
+  const ok = typeof f.name === 'string' && typeof f.mime === 'string' && Number.isSafeInteger(f.size) && f.size >= 0 &&
+    (f.fid === undefined || (/^[0-9a-f]{32}$/.test(f.fid) && typeof f.key === 'string' && f.key.length === 44 && Number.isSafeInteger(f.n) && f.n === Math.ceil(f.size / CHUNK)));
+  if (!ok) return null;
+  const out = { name: f.name.slice(0, 200), mime: f.mime.slice(0, 100), size: f.size };
+  if (f.fid) Object.assign(out, { fid: f.fid, key: f.key, n: f.n });
+  if (Number.isSafeInteger(f.w) && Number.isSafeInteger(f.h) && f.w > 0 && f.h > 0 && f.w < 30000 && f.h < 30000) Object.assign(out, { w: f.w, h: f.h });
+  return out;
+}
+
+// ---------------------------------------------------------------- direct messages
+const Convs = new Map(); // peer id -> { msgs: [], loaded, more, loading }
+const dmKeys = new Map();
+function conv(id) {
+  if (!Convs.has(id)) Convs.set(id, { msgs: [], loaded: false, more: false, loading: false });
+  return Convs.get(id);
+}
+async function dmKey(peer) {
+  if (dmKeys.has(peer)) return dmKeys.get(peer);
+  const u = S.users.get(peer);
+  if (!u || !u.pub) throw new Error('unknown person');
+  const p = (async () => {
+    const shared = await ecdh(Me.priv, unb64(u.pub));
+    const base = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+    return subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('choopa-dm-v1'), info: enc.encode([Me.id, peer].sort().join('|')) },
+      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  })();
+  dmKeys.set(peer, p);
+  p.catch(() => dmKeys.delete(peer));
+  return p;
+}
+// The sender and recipient are bound into the ciphertext, so the server can't
+// pass off a message as coming from someone else.
+const dmAad = (from, to) => enc.encode(`choopa-dm|${from}|${to}`);
+async function sealDm(to, body) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: dmAad(Me.id, to) }, await dmKey(to), enc.encode(JSON.stringify(body)));
+  return { iv: b64(iv), ct: b64(ct) };
+}
+async function openDm(m) {
+  const peer = m.from === Me.id ? m.to : m.from;
+  if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) m = { ...m, mid: randHex(8) };
+  if (!Number.isFinite(m.ts)) m = { ...m, ts: Date.now() };
+  // Written by the server, not encrypted: a call nobody answered
+  if (m.call === 'missed') return { mid: m.mid, from: m.from, to: m.to, ts: m.ts, text: '', call: 'missed', system: true };
+  try {
+    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv), additionalData: dmAad(m.from, m.to) }, await dmKey(peer), unb64(m.ct));
+    const body = JSON.parse(dec.decode(pt));
+    return { mid: m.mid, from: m.from, ts: m.ts, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file) };
+  } catch { return { mid: m.mid, from: m.from, ts: m.ts, text: '', broken: true }; }
+}
+
+function openConversation(id) {
+  if (!S.users.has(id) || id === S.me.id) return;
+  S.dm = id;
+  showView('dm');
+  const c = conv(id);
+  renderDm(true);
+  if (!c.loaded && !c.loading) loadHistory(id);
+  markRead(id);
+  setTimeout(() => $('#dm-input').focus(), 0);
+}
+function loadHistory(id) {
+  const c = conv(id);
+  if (c.loading || !Net.online()) return;
+  c.loading = true;
+  const oldest = c.msgs.find((m) => !m.pending);
+  Net.send({ t: 'history', with: id, limit: 60, before: c.loaded && oldest ? oldest.ts : undefined });
+}
+async function onHistory(msg) {
+  const c = conv(msg.with);
+  const got = [];
+  for (const m of msg.msgs) got.push(await openDm(m));
+  const known = new Set(c.msgs.map((m) => m.mid));
+  c.msgs = [...got.filter((m) => !known.has(m.mid)), ...c.msgs].sort((a, b) => (a.pending ? 1 : 0) - (b.pending ? 1 : 0) || a.ts - b.ts);
+  const first = !c.loaded;
+  c.loaded = true;
+  c.loading = false;
+  c.more = msg.more;
+  if (S.view === 'dm' && S.dm === msg.with) {
+    const box = $('#dm-messages');
+    const fromBottom = box.scrollHeight - box.scrollTop;
+    renderDm(first);
+    if (!first) box.scrollTop = box.scrollHeight - fromBottom; // keep the reading position after loading older messages
+    markRead(msg.with);
+  }
+}
+async function onDm(raw) {
+  const peer = raw.from === Me.id ? raw.to : raw.from;
+  const m = await openDm(raw);
+  const c = conv(peer);
+  const i = c.msgs.findIndex((x) => x.mid === m.mid);
+  if (i >= 0) { m.localUrl = c.msgs[i].localUrl; c.msgs[i] = m; } // our own message, now stored
+  else if (c.loaded) c.msgs.push(m);
+  const viewing = S.view === 'dm' && S.dm === peer;
+  if (viewing) appendOrReplaceDm(m);
+  if (raw.from !== Me.id) {
+    if (viewing && document.hasFocus()) markRead(peer, m.ts);
+    else if (m.call) { // the ringing already made a sound and a notification
+      S.unreadDm.set(peer, (S.unreadDm.get(peer) || 0) + 1);
+      const x = S.missed.get(peer);
+      S.missed.set(peer, { n: (x ? x.n : 0) + 1, ts: m.ts });
+      renderNav();
+      updateBadge();
+    } else {
+      S.unreadDm.set(peer, (S.unreadDm.get(peer) || 0) + 1);
+      renderNav();
+      updateBadge();
+      sound('msg');
+      notify(userName(peer), m.text || (m.file ? attachmentLabel(m.file) : 'New message'), () => openConversation(peer));
+      api().attention({});
+    }
+  }
+}
+function deleteDm(peer, m) {
+  if (!Net.online()) return toast("You're offline right now.", true);
+  Net.send({ t: 'dm-del', with: peer, mid: m.mid });
+}
+function onDmDel(msg) {
+  const c = conv(msg.with);
+  const i = c.msgs.findIndex((x) => x.mid === msg.mid);
+  if (i < 0) return;
+  const [m] = c.msgs.splice(i, 1);
+  Files.forget(m.file);
+  if (S.view === 'dm' && S.dm === msg.with) {
+    const box = $('#dm-messages'), top = box.scrollTop;
+    renderDm(false);
+    box.scrollTop = top;
+  }
+}
+const attachmentLabel = (f) => ({ image: f.mime === 'image/gif' ? 'Sent a GIF' : 'Sent a picture', video: 'Sent a video', file: 'Sent a file' })[kindOf(f.mime)];
+
+function markRead(peer, ts) {
+  const c = conv(peer);
+  // Only server timestamps: a pending message carries this PC's clock, which may be off
+  const stored = c.msgs.filter((m) => !m.pending);
+  const last = ts || (stored.length ? stored[stored.length - 1].ts : 0);
+  if (S.unreadDm.get(peer) || S.missed.has(peer)) { S.unreadDm.delete(peer); S.missed.delete(peer); renderNav(); updateBadge(); }
+  if (last && Net.online()) Net.send({ t: 'read', with: peer, ts: last });
+}
+
+function renderDm(scrollDown) {
+  const id = S.dm;
+  const u = S.users.get(id);
+  if (!u) return;
+  fillAvatar($('#dm-head .avatar'), u.name, u.avatar);
+  $('#dm-head .dm-name').textContent = u.name;
+  $('#dm-head .dm-status').textContent = statusText(u);
+  $('#dm-head .dot').className = 'dot ' + dotClass(u);
+  renderDmCallButton();
+  const c = conv(id);
+  const box = $('#dm-messages');
+  box.innerHTML = '';
+  const top = document.createElement('div');
+  top.className = 'dm-top';
+  if (c.loaded && !c.more) top.innerHTML = `<div class="avatar big"></div><h3></h3><p>This is the start of your messages with ${esc(u.name)}. Only the two of you can read them.</p>`;
+  else if (c.more) top.innerHTML = '<button class="ghost load-more">Load older messages</button>';
+  else top.innerHTML = '<div class="waiting">Loading…</div>';
+  if (top.querySelector('.avatar')) { fillAvatar(top.querySelector('.avatar'), u.name, u.avatar); top.querySelector('h3').textContent = u.name; }
+  if (top.querySelector('.load-more')) top.querySelector('.load-more').onclick = () => loadHistory(id);
+  box.appendChild(top);
+  let prev = null;
+  for (const m of c.msgs) { appendDmEl(box, m, prev); prev = m; }
+  if (scrollDown) box.scrollTop = box.scrollHeight;
+}
+function appendDmEl(box, m, prev) {
+  if (!prev || new Date(prev.ts).toDateString() !== new Date(m.ts).toDateString()) {
+    const sep = document.createElement('div');
+    sep.className = 'day-sep';
+    sep.textContent = dayLabel(m.ts);
+    box.appendChild(sep);
+    prev = null;
+  }
+  const el = m.call ? callEntryEl(m) : m.broken ? Object.assign(document.createElement('div'), { className: 'msg system', textContent: "A message couldn't be decrypted." }) : msgEl(m, prev);
+  box.appendChild(el);
+  return el;
+}
+// "Missed call" line in a conversation
+function callEntryEl(m) {
+  const mine = m.from === Me.id;
+  const d = document.createElement('div');
+  d.className = 'msg call-entry' + (mine ? '' : ' missed');
+  d.dataset.mid = m.mid;
+  const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  d.innerHTML = `<span class="ce-icon">${I.phoneMissed}</span><span class="ce-text"></span><span class="ce-time">${time}</span>`;
+  d.querySelector('.ce-text').textContent = mine ? `You called ${userName(m.to)}. No answer.` : `Missed call from ${userName(m.from)}`;
+  if (!mine) {
+    const b = document.createElement('button');
+    b.className = 'ghost small';
+    b.textContent = 'Call back';
+    b.onclick = () => callBack(m.from);
+    d.appendChild(b);
+  }
+  return d;
+}
+function appendOrReplaceDm(m) {
+  const box = $('#dm-messages');
+  const atBottom = scrolledToBottom(box);
+  const old = m.mid && box.querySelector(`.msg[data-mid="${m.mid}"]`);
+  if (old) {
+    const c = conv(S.dm);
+    const i = c.msgs.findIndex((x) => x.mid === m.mid);
+    old.replaceWith(msgEl(m, i > 0 ? c.msgs[i - 1] : null));
+  } else {
+    const c = conv(S.dm);
+    const i = c.msgs.indexOf(m);
+    appendDmEl(box, m, i > 0 ? c.msgs[i - 1] : null);
+  }
+  if (atBottom || m.from === Me.id) box.scrollTop = box.scrollHeight;
+}
+
+async function sendDmText(text) {
+  const to = S.dm;
+  if (!to || !Net.online()) return toast("You're offline right now.", true);
+  const mid = randHex(8);
+  const m = { mid, from: Me.id, ts: Date.now(), text, pending: true };
+  const c = conv(to);
+  c.msgs.push(m);
+  appendOrReplaceDm(m);
+  try {
+    const { iv, ct } = await sealDm(to, { text });
+    Net.send({ t: 'dm', to, mid, iv, ct });
+  } catch (e) { toast("Couldn't send that message.", true); }
+}
+async function sendDmFiles(files) {
+  const to = S.dm;
+  if (!to || !Net.online()) return toast("You're offline right now.", true);
+  for (const f of files) {
+    const mid = randHex(8);
+    const m = { mid, from: Me.id, ts: Date.now(), text: '', file: { name: f.name, mime: f.type || 'application/octet-stream', size: f.size }, localUrl: URL.createObjectURL(f), pending: true, progress: 0 };
+    const c = conv(to);
+    c.msgs.push(m);
+    if (S.dm === to) appendOrReplaceDm(m);
+    try {
+      const file = await Files.upload(f, (p) => { const bar = $(`#dm-messages .msg[data-mid="${mid}"] .up-progress i`); if (bar) bar.style.width = Math.round(p * 100) + '%'; });
+      m.file = file;
+      const { iv, ct } = await sealDm(to, { text: '', file });
+      Net.send({ t: 'dm', to, mid, iv, ct, fid: file.fid });
+    } catch (e) {
+      c.msgs.splice(c.msgs.indexOf(m), 1);
+      $(`#dm-messages .msg[data-mid="${mid}"]`)?.remove();
+      toast(e.message || "Couldn't send that file.", true);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- composers
+// A message box: Enter sends, Shift+Enter adds a line, paste or drop files to send them.
+function wireComposer(form, input, { onText, onFiles, dropZone }) {
+  const grow = () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 160) + 'px'; };
+  input.addEventListener('input', grow);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+  });
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    onText(text);
+    input.value = '';
+    grow();
+  };
+  input.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData && e.clipboardData.files || [])];
+    if (files.length) { e.preventDefault(); onFiles(files); }
+  });
+  form.querySelector('.emoji-btn').onclick = (e) => { e.preventDefault(); Emoji.open(e.currentTarget, input); };
+  const picker = form.querySelector('input[type=file]');
+  form.querySelector('.attach-btn').onclick = (e) => { e.preventDefault(); picker.value = ''; picker.click(); };
+  picker.onchange = () => { const files = [...picker.files]; if (files.length) onFiles(files); };
+  let depth = 0;
+  dropZone.addEventListener('dragenter', (e) => { if (e.dataTransfer.types.includes('Files')) { depth++; dropZone.classList.add('dropping'); } });
+  dropZone.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; dropZone.classList.remove('dropping'); } });
+  dropZone.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+  dropZone.addEventListener('drop', (e) => {
+    depth = 0; dropZone.classList.remove('dropping');
+    const files = [...e.dataTransfer.files];
+    if (files.length) { e.preventDefault(); onFiles(files); }
+  });
+}
+
+function openLightbox(url) {
+  const lb = $('#lightbox');
+  lb.querySelector('img').src = url;
+  lb.classList.remove('hidden');
+}
+
+function wireChat() {
+  // Files dropped anywhere else are ignored (Chromium would otherwise open them in the window)
+  document.addEventListener('dragover', (e) => e.preventDefault());
+  document.addEventListener('drop', (e) => e.preventDefault());
+  wireComposer($('#chat-form'), $('#chat-input'), { onText: sendCallText, onFiles: sendCallFiles, dropZone: $('#chat') });
+  wireComposer($('#dm-form'), $('#dm-input'), { onText: sendDmText, onFiles: sendDmFiles, dropZone: $('#pane-dm') });
+  $('#dm-messages').addEventListener('scroll', (e) => {
+    const c = S.dm && conv(S.dm);
+    if (c && c.more && !c.loading && e.target.scrollTop < 60) loadHistory(S.dm);
+  });
+  $('#lightbox').onclick = () => $('#lightbox').classList.add('hidden');
+  wireContextMenu();
+  window.addEventListener('focus', () => {
+    if (S.view === 'dm' && S.dm) markRead(S.dm);
+    if (S.chatOpen && S.unread && S.view === 'call') { S.unread = 0; renderControls(); }
+  });
+}
+
+// ---------------------------------------------------------------- right-click menu
+// Built here from whatever was clicked, shown by the main process as a native menu.
+function wireContextMenu() {
+  let actions = new Map();
+  api().onMenuPick((id) => { const fn = actions.get(id); actions = new Map(); if (fn) fn(); });
+  document.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const t = e.target;
+    const items = [];
+    actions = new Map();
+    const add = (label, extra) => {
+      const it = { id: String(items.length), label, ...(typeof extra === 'function' ? {} : extra) };
+      if (typeof extra === 'function') actions.set(it.id, extra);
+      items.push(it);
+    };
+    const sep = () => { if (items.length && !items[items.length - 1].sep) items.push({ sep: true }); };
+
+    const field = t.closest('textarea, input:not([type=checkbox]):not([type=range]):not([type=file]):not([type=number])');
+    if (field) {
+      const has = field.selectionEnd > field.selectionStart, secret = field.type === 'password';
+      items.push({ role: 'cut', label: 'Cut', enabled: has && !secret && !field.readOnly });
+      items.push({ role: 'copy', label: 'Copy', enabled: has && !secret });
+      items.push({ role: 'paste', label: 'Paste', enabled: !field.readOnly });
+      sep();
+      items.push({ role: 'selectAll', label: 'Select all' });
+      return api().contextMenu(items, e.clientX, e.clientY);
+    }
+
+    if (String(getSelection()).trim()) items.push({ role: 'copy', label: 'Copy' });
+    const link = t.closest('a[href^="http"]');
+    if (link) {
+      sep();
+      add('Open link', () => window.open(link.href));
+      add('Copy link', { copyText: link.href });
+    }
+    const bubble = t.closest('.msg[data-mid]');
+    const m = bubble && msgData.get(bubble);
+    if (m) {
+      const img = t.closest('.att-image.ready img');
+      if (m.file) {
+        sep();
+        if (img) add('Copy image', { copyImage: true });
+        const url = m.localUrl;
+        if (url || m.file.fid) add(kindOf(m.file.mime) === 'file' ? 'Save file' : `Save ${kindOf(m.file.mime)}`, () => saveAttachment(m.file, url));
+      }
+      if (m.text && !String(getSelection()).trim()) { sep(); add('Copy text', { copyText: m.text }); }
+      const mine = bubble.dataset.from === S.me.id;
+      if (mine && !m.pending && m.mid) {
+        sep();
+        if (bubble.closest('#dm-messages')) add('Delete message', () => deleteDm(S.dm, m));
+        else add('Delete message', () => deleteCallMsg(bubble));
+      }
+    }
+    if (items.length) api().contextMenu(items, e.clientX, e.clientY);
+  });
+}
+async function saveAttachment(file, localUrl) {
+  try {
+    const url = localUrl || await Files.get(file);
+    const a = document.createElement('a');
+    a.href = url; a.download = file.name || 'file';
+    document.body.appendChild(a); a.click(); a.remove();
+  } catch { toast('That file is no longer available.', true); }
+}

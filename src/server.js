@@ -1,0 +1,637 @@
+// Choopa Chat server. Runs inside the host's app (main process).
+// - Lets people in only after the host approves them (see proto.js for the handshake).
+// - Tracks who is online and who is in which call, rings people, relays WebRTC signaling.
+// - Stores direct messages (end-to-end encrypted by the clients, so only ciphertext here)
+//   and uploaded files (also encrypted by the clients) so they reach people who were offline.
+// Audio and video never pass through here: calls are peer-to-peer.
+const { startStun } = require('./stun');
+const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const P = require('./proto');
+
+const MAX_IN_CALL = 6;
+const MAX_FRAME = 1024 * 1024;
+const MAX_PENDING = 5;
+const RING_MS = 30000;
+const MAX_FILE = 100 * 1024 * 1024;
+const FILES_CAP = 5 * 1024 * 1024 * 1024; // oldest files are dropped past this
+const DM_KEEP = 5000;                      // messages kept per conversation
+const MAX_DM_CT = 96 * 1024;
+const NAME_MAX = 32;
+
+const validAvatar = (d) => (typeof d === 'string' && d.length < 150000 && /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(d) ? d : null);
+const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim().slice(0, NAME_MAX) || 'Guest';
+const isId = (s) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------- storage
+function makeStore(dir) {
+  fs.mkdirSync(path.join(dir, 'dms'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
+  const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return d; } };
+  const writeJson = (f, v) => {
+    const file = path.join(dir, f), tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(v));
+    fs.renameSync(tmp, file);
+  };
+  const timers = new Map();
+  const later = (f, fn) => {
+    if (timers.has(f)) return;
+    timers.set(f, { fn, t: setTimeout(() => { timers.delete(f); try { writeJson(f, fn()); } catch (e) { console.error('save failed', f, e); } }, 400) });
+  };
+
+  const state = readJson('state.json', { members: {}, reads: {} });
+  const files = readJson('files.json', {});
+  // Uploads that never finished (app closed mid-upload) are useless
+  for (const [fid, f] of Object.entries(files)) if (!f.done) { delete files[fid]; try { fs.unlinkSync(path.join(dir, 'files', fid)); } catch {} }
+  const convs = new Map();
+  for (const f of fs.readdirSync(path.join(dir, 'dms'))) {
+    const m = f.match(/^([0-9a-f]{16}_[0-9a-f]{16})\.json$/);
+    if (m) convs.set(m[1], readJson(path.join('dms', f), []));
+  }
+  return {
+    state, files, convs,
+    saveState: () => later('state.json', () => state),
+    saveFiles: () => later('files.json', () => files),
+    saveConv: (k) => later(path.join('dms', k + '.json'), () => convs.get(k) || []),
+    // Write whatever is still waiting (on shutdown)
+    flush: () => { for (const [f, { fn, t }] of timers) { clearTimeout(t); try { writeJson(f, fn()); } catch (e) { console.error('save failed', f, e); } } timers.clear(); },
+    filePath: (fid) => path.join(dir, 'files', fid),
+  };
+}
+
+// ---------------------------------------------------------------- app updates
+// The host picks a new installer; the server keeps one per platform, signs its
+// hash with the server key (the one every app has pinned) and offers it to everyone.
+const UPDATE_MAX = 400 * 1024 * 1024;
+const isVersion = (v) => typeof v === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v);
+function signingKey(ecdh) {
+  const pub = ecdh.getPublicKey(), b64u = (b) => Buffer.from(b).toString('base64url');
+  return crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: b64u(ecdh.getPrivateKey()), x: b64u(pub.subarray(1, 33)), y: b64u(pub.subarray(33, 65)) } });
+}
+function loadUpdates(dir) {
+  const out = {};
+  for (const platform of ['win32', 'linux']) {
+    try {
+      const u = JSON.parse(fs.readFileSync(path.join(dir, platform + '.json'), 'utf8'));
+      if (fs.statSync(path.join(dir, platform + '.bin')).size === u.size) out[platform] = u;
+    } catch {}
+  }
+  return out;
+}
+
+function serverKey(dir) {
+  const file = path.join(dir, 'server-key.json');
+  const ecdh = crypto.createECDH('prime256v1');
+  try { ecdh.setPrivateKey(Buffer.from(JSON.parse(fs.readFileSync(file, 'utf8')).priv, 'hex')); }
+  catch {
+    ecdh.generateKeys();
+    fs.writeFileSync(file, JSON.stringify({ priv: ecdh.getPrivateKey('hex') }), { mode: 0o600 });
+  }
+  return ecdh;
+}
+
+// ---------------------------------------------------------------- server
+function startServer({ port = 47800, dir, ownerPub }) {
+  const db = makeStore(dir);
+  const S = db.state;
+  const skey = serverKey(dir);
+  const sPub = skey.getPublicKey();
+  const updDir = path.join(dir, 'updates');
+  fs.mkdirSync(updDir, { recursive: true });
+  const updates = loadUpdates(updDir);
+  let ownerId = null;
+
+  const sessions = new Map(); // id -> session (pending or online)
+  const calls = new Map();    // callId -> { id, members: Set<id> }
+  const rings = new Map();    // `${call}|${to}` -> { call, from, to, timer }
+
+  return new Promise((resolve, reject) => {
+    const wss = new WebSocketServer({ port, maxPayload: MAX_FRAME });
+
+    // ---- sending
+    const send = (s, msg, bin) => {
+      if (!s || s.ws.readyState !== 1 || !s.keys) return false;
+      s.ws.send(P.seal(s.keys.s2c, s.sendSeq++, msg, bin));
+      return true;
+    };
+    const online = () => [...sessions.values()].filter((s) => s.state === 'ok');
+    const sendTo = (id, msg) => { const s = sessions.get(id); if (s && s.state === 'ok') send(s, msg); };
+
+    function roster() {
+      const users = Object.values(S.members).filter((m) => m.status === 'approved').map((m) => {
+        const s = sessions.get(m.id);
+        const on = !!s && s.state === 'ok';
+        return { id: m.id, name: m.name, pub: m.pub, owner: !!m.owner, online: on, call: on ? s.call : null, seen: m.seen || 0 };
+      });
+      const callList = [...calls.values()].map((c) => ({
+        id: c.id, members: [...c.members],
+        ringing: [...rings.values()].filter((r) => r.call === c.id).map((r) => r.to),
+      }));
+      return { t: 'roster', users, calls: callList };
+    }
+    let rosterTimer = null;
+    const pushRoster = () => {
+      if (rosterTimer) return;
+      rosterTimer = setImmediate(() => { rosterTimer = null; const r = roster(); for (const s of online()) send(s, r); });
+    };
+
+    function adminInfo() {
+      const requests = [...sessions.values()].filter((s) => s.state === 'pending')
+        .map((s) => ({ id: s.id, name: s.name, avatar: s.avatar, code: s.code }));
+      const members = Object.values(S.members).map((m) => ({ id: m.id, name: m.name, status: m.status, owner: !!m.owner, seen: m.seen || 0, added: m.added || 0 }));
+      return { t: 'admin', requests, members };
+    }
+    const pushAdmin = () => { if (ownerId) sendTo(ownerId, adminInfo()); };
+
+    function setOwner(pubB64) {
+      const raw = P.rawKey(pubB64);
+      if (!raw) return;
+      ownerId = P.idOf(raw);
+      for (const m of Object.values(S.members)) if (m.owner && m.id !== ownerId) m.owner = false;
+      const m = S.members[ownerId] || (S.members[ownerId] = { id: ownerId, pub: pubB64, name: 'Host', added: Date.now() });
+      Object.assign(m, { pub: pubB64, status: 'approved', owner: true });
+      db.saveState();
+      pushRoster();
+    }
+    setOwner(ownerPub);
+
+    // ---- conversations
+    const convKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+    function unreadFor(id) {
+      const out = {};
+      const reads = S.reads[id] || {};
+      for (const [k, list] of db.convs) {
+        const [a, b] = k.split('_');
+        if (a !== id && b !== id) continue;
+        const other = a === id ? b : a;
+        const since = reads[other] || 0;
+        let n = 0;
+        for (let i = list.length - 1; i >= 0 && list[i].ts > since; i--) if (list[i].from === other) n++;
+        if (n) out[other] = n;
+      }
+      return out;
+    }
+
+    // Missed calls since this person last read each conversation: { otherId: { n, ts } }
+    function missedFor(id) {
+      const out = {};
+      const reads = S.reads[id] || {};
+      for (const [k, list] of db.convs) {
+        const [a, b] = k.split('_');
+        if (a !== id && b !== id) continue;
+        const other = a === id ? b : a;
+        const since = reads[other] || 0;
+        for (let i = list.length - 1; i >= 0 && list[i].ts > since; i--) {
+          const x = list[i];
+          if (x.from !== other || x.call !== 'missed') continue;
+          const o = out[other] || (out[other] = { n: 0, ts: x.ts });
+          o.n++;
+        }
+      }
+      return out;
+    }
+    function storeDm(msg) {
+      const k = convKey(msg.from, msg.to);
+      if (!db.convs.has(k)) db.convs.set(k, []);
+      const list = db.convs.get(k);
+      const last = list.length ? list[list.length - 1].ts : 0;
+      msg.ts = Math.max(Date.now(), last + 1);
+      list.push(msg);
+      if (list.length > DM_KEEP) list.splice(0, list.length - DM_KEEP);
+      db.saveConv(k);
+      return msg;
+    }
+    // A call nobody picked up goes into the two people's conversation, so it's
+    // still there (and counts as unread) after the toast and notification are gone.
+    // The server knows who called whom anyway, so this entry isn't encrypted.
+    function logMissedCall(from, to) {
+      if (!approvedMember(from) || !approvedMember(to) || from === to) return;
+      const msg = storeDm({ mid: crypto.randomBytes(8).toString('hex'), from, to, ts: 0, call: 'missed' });
+      sendTo(from, { t: 'dm', m: msg });
+      sendTo(to, { t: 'dm', m: msg });
+    }
+
+    // ---- files
+    const fileOf = (fid) => (typeof fid === 'string' && Object.hasOwn(db.files, fid) ? db.files[fid] : null);
+    function grant(fid, by, ids) {
+      const f = fileOf(fid);
+      if (!f || f.owner !== by) return;
+      for (const id of ids) if (!f.allowed.includes(id)) f.allowed.push(id);
+      db.saveFiles();
+    }
+    function dropFile(fid) {
+      delete db.files[fid];
+      try { fs.unlinkSync(db.filePath(fid)); } catch {}
+      db.saveFiles();
+    }
+    function makeRoom(bytes) {
+      const done = Object.entries(db.files).filter(([, f]) => f.done).sort((a, b) => a[1].created - b[1].created);
+      let total = Object.values(db.files).reduce((n, f) => n + (f.bytes || 0), 0);
+      while (total + bytes > FILES_CAP && done.length) { const [fid, f] = done.shift(); total -= f.bytes || 0; dropFile(fid); }
+    }
+    async function streamFile(s, fid) {
+      const f = fileOf(fid);
+      if (!f || !f.done || (f.owner !== s.id && !f.allowed.includes(s.id))) return send(s, { t: 'get-fail', fid });
+      let fd;
+      try { fd = fs.openSync(db.filePath(fid), 'r'); } catch { return send(s, { t: 'get-fail', fid }); }
+      try {
+        for (let i = 0; i < f.n; i++) {
+          const len = i < f.n - 1 ? P.CHUNK + 16 : f.size - (f.n - 1) * P.CHUNK + 16;
+          const buf = Buffer.alloc(len);
+          fs.readSync(fd, buf, 0, len, i * (P.CHUNK + 16));
+          // Don't flood the socket: calls' signaling shares it
+          while (s.ws.readyState === 1 && s.ws.bufferedAmount > 2 * 1024 * 1024) await sleep(15);
+          if (s.ws.readyState !== 1 || sessions.get(s.id) !== s) return;
+          send(s, { t: 'chunk', fid, i, n: f.n }, buf);
+        }
+      } catch (e) { send(s, { t: 'get-fail', fid }); }
+      finally { fs.closeSync(fd); }
+    }
+    // ---- app updates
+    function publishUpdate(file) {
+      const name = path.basename(String(file));
+      const platform = /\.exe$/i.test(name) ? 'win32' : /\.AppImage$/i.test(name) ? 'linux' : null;
+      if (!platform) throw new Error('Pick the Windows installer (ChoopaChat-Setup-….exe) or a Linux .AppImage.');
+      if (/portable/i.test(name)) throw new Error("That's the portable exe. Pick ChoopaChat-Setup-….exe instead.");
+      const version = (name.match(/\d+\.\d+\.\d+/) || [])[0];
+      if (!isVersion(version)) throw new Error('The file name needs the version in it, like ChoopaChat-Setup-2.2.0.exe.');
+      const data = fs.readFileSync(file);
+      if (!data.length || data.length > UPDATE_MAX) throw new Error('That file is empty or too big.');
+      const u = { platform, version, size: data.length, sha256: crypto.createHash('sha256').update(data).digest('hex'), n: Math.ceil(data.length / P.CHUNK) };
+      u.sig = crypto.sign('sha256', Buffer.from(P.updateManifest(u)), { key: signingKey(skey), dsaEncoding: 'ieee-p1363' }).toString('base64');
+      const bin = path.join(updDir, platform + '.bin');
+      fs.writeFileSync(bin + '.tmp', data);
+      fs.renameSync(bin + '.tmp', bin);
+      fs.writeFileSync(path.join(updDir, platform + '.json'), JSON.stringify(u));
+      updates[platform] = u;
+      for (const o of online()) send(o, { t: 'update', u });
+      return u;
+    }
+    async function streamUpdate(s, platform, version) {
+      const u = Object.hasOwn(updates, platform) ? updates[platform] : null;
+      if (!u || u.version !== version || s.updating) return send(s, { t: 'upd-fail', version });
+      s.updating = true;
+      let fd;
+      try {
+        fd = fs.openSync(path.join(updDir, platform + '.bin'), 'r');
+        for (let i = 0; i < u.n; i++) {
+          if (updates[platform] !== u) return send(s, { t: 'upd-fail', version }); // replaced meanwhile
+          const buf = Buffer.alloc(Math.min(P.CHUNK, u.size - i * P.CHUNK));
+          fs.readSync(fd, buf, 0, buf.length, i * P.CHUNK);
+          while (s.ws.readyState === 1 && s.ws.bufferedAmount > 2 * 1024 * 1024) await sleep(15);
+          if (s.ws.readyState !== 1 || sessions.get(s.id) !== s) return;
+          send(s, { t: 'upd-chunk', version, i, n: u.n }, buf);
+        }
+      } catch { send(s, { t: 'upd-fail', version }); }
+      finally { s.updating = false; if (fd !== undefined) fs.closeSync(fd); }
+    }
+
+    function upload(s, m, bin) {
+      const { fid, i, n, size } = m;
+      if (typeof fid !== 'string' || !/^[0-9a-f]{32}$/.test(fid)) return;
+      const fail = (error) => {
+        const f = fileOf(fid);
+        if (f && f.owner === s.id && !f.done) dropFile(fid);
+        send(s, { t: 'up-fail', fid, error });
+      };
+      let f = fileOf(fid);
+      if (i === 0) {
+        if (f) return send(s, { t: 'up-fail', fid, error: 'duplicate' });
+        if (!Number.isSafeInteger(size) || size < 1 || size > MAX_FILE) return fail('File is too big (100 MB max).');
+        if (n !== Math.ceil(size / P.CHUNK)) return fail('bad chunking');
+        makeRoom(size + n * 16);
+        f = db.files[fid] = { owner: s.id, size, n, bytes: 0, got: 0, done: false, created: Date.now(), allowed: [] };
+        try { fs.writeFileSync(db.filePath(fid), Buffer.alloc(0)); } catch { return fail("The host's disk refused the file."); }
+      }
+      if (!f || f.owner !== s.id || f.done || i !== f.got || n !== f.n) return fail('out of order');
+      const want = i < f.n - 1 ? P.CHUNK + 16 : f.size - (f.n - 1) * P.CHUNK + 16;
+      if (bin.length !== want) return fail('bad chunk');
+      try { fs.appendFileSync(db.filePath(fid), bin); } catch { return fail("The host's disk refused the file."); }
+      f.got++; f.bytes += bin.length;
+      if (f.got === f.n) { f.done = true; db.saveFiles(); send(s, { t: 'up-done', fid }); }
+    }
+
+    // ---- calls and ringing
+    function endRing(key, why) {
+      const r = rings.get(key);
+      if (!r) return;
+      clearTimeout(r.timer);
+      rings.delete(key);
+      if (why === 'declined' || why === 'timeout' || why === 'offline') sendTo(r.from, { t: 'ring-end', call: r.call, to: r.to, why });
+      if (why === 'timeout' || why === 'ended') sendTo(r.to, { t: 'ring-end', call: r.call, from: r.from, why: 'missed' });
+      if (why === 'timeout' || why === 'ended' || why === 'offline') logMissedCall(r.from, r.to);
+      pushRoster();
+    }
+    function ring(callId, from, to) {
+      const key = `${callId}|${to}`;
+      if (rings.has(key)) return;
+      rings.set(key, { call: callId, from, to, timer: setTimeout(() => endRing(key, 'timeout'), RING_MS) });
+      sendTo(to, { t: 'ring', call: callId, from });
+      pushRoster();
+    }
+    function joinCall(s, c) {
+      if (s.call === c.id) return;
+      if (c.members.size >= MAX_IN_CALL) return send(s, { t: 'call-fail', error: 'That call is full (6 people max).' });
+      if (s.call) leaveCall(s);
+      const key = `${c.id}|${s.id}`;
+      if (rings.has(key)) { clearTimeout(rings.get(key).timer); rings.delete(key); }
+      const peers = [...c.members];
+      c.members.add(s.id);
+      s.call = c.id;
+      send(s, { t: 'joined', call: c.id, peers });
+      for (const id of peers) sendTo(id, { t: 'peer-joined', call: c.id, id: s.id });
+      pushRoster();
+    }
+    function leaveCall(s) {
+      const c = s.call && calls.get(s.call);
+      s.call = null;
+      if (!c) return;
+      c.members.delete(s.id);
+      for (const id of c.members) sendTo(id, { t: 'peer-left', call: c.id, id: s.id });
+      if (!c.members.size) {
+        calls.delete(c.id);
+        for (const [k, r] of [...rings]) if (r.call === c.id) endRing(k, 'ended');
+      }
+      pushRoster();
+    }
+    function newCall() {
+      const c = { id: crypto.randomBytes(8).toString('hex'), members: new Set() };
+      calls.set(c.id, c);
+      return c;
+    }
+
+    // ---- session lifecycle
+    function dropSession(s) {
+      if (!s.id || sessions.get(s.id) !== s) return;
+      sessions.delete(s.id);
+      const was = s.state;
+      s.state = 'closed';
+      if (s.call) leaveCall(s);
+      for (const [k, r] of [...rings]) if (r.to === s.id) endRing(k, 'offline');
+      for (const [fid, f] of Object.entries(db.files)) if (f.owner === s.id && !f.done) dropFile(fid);
+      const m = S.members[s.id];
+      if (m && was === 'ok') { m.seen = Date.now(); db.saveState(); }
+      if (was === 'pending') pushAdmin();
+      pushRoster();
+    }
+    function goOnline(s) {
+      s.state = 'ok';
+      const m = S.members[s.id];
+      m.name = s.name;
+      if (s.avatarSet) m.avatar = s.avatar;
+      m.seen = Date.now();
+      db.saveState();
+      const avatars = {};
+      for (const x of Object.values(S.members)) if (x.status === 'approved' && x.avatar) avatars[x.id] = x.avatar;
+      send(s, { ...roster(), t: 'welcome', you: { id: s.id, owner: s.id === ownerId }, unread: unreadFor(s.id), missed: missedFor(s.id), avatars });
+      pushRoster();
+      // After the roster that introduces them, or others would drop the picture of an unknown person
+      setImmediate(() => { for (const o of online()) if (o !== s) send(o, { t: 'avatar', id: s.id, d: m.avatar || null }); });
+      if (s.id === ownerId) send(s, adminInfo());
+      for (const u of Object.values(updates)) send(s, { t: 'update', u });
+    }
+    function login(s, m) {
+      s.id = P.idOf(s.pub);
+      s.name = cleanName(m.name);
+      s.avatarSet = 'avatar' in m;
+      s.avatar = validAvatar(m.avatar);
+      s.code = P.codeOf(s.pub, sPub);
+      const mem = S.members[s.id];
+      if (mem && mem.status === 'blocked') { send(s, { t: 'blocked' }); return s.ws.close(4005, 'blocked'); }
+      const old = sessions.get(s.id);
+      if (old) { old.ws.close(4009, 'replaced'); dropSession(old); }
+      if (mem && mem.status === 'approved') { sessions.set(s.id, s); return goOnline(s); }
+      if ([...sessions.values()].filter((x) => x.state === 'pending').length >= MAX_PENDING) {
+        send(s, { t: 'busy' });
+        return s.ws.close(4008, 'busy');
+      }
+      sessions.set(s.id, s);
+      s.state = 'pending';
+      send(s, { t: 'pending', code: s.code });
+      pushAdmin();
+    }
+
+    // ---- messages from an approved, online person
+    const approvedMember = (id) => isId(id) && Object.hasOwn(S.members, id) && S.members[id].status === 'approved';
+    function handle(s, m, bin) {
+      switch (m.t) {
+        case 'profile': {
+          const mem = S.members[s.id];
+          if ('name' in m) { mem.name = s.name = cleanName(m.name); pushRoster(); }
+          if ('avatar' in m) {
+            mem.avatar = validAvatar(m.avatar);
+            for (const o of online()) send(o, { t: 'avatar', id: s.id, d: mem.avatar });
+          }
+          db.saveState();
+          break;
+        }
+        case 'call': { // ring someone, starting a call if we're not in one
+          const to = m.to;
+          if (to === s.id || !approvedMember(to)) return send(s, { t: 'ring-end', to, why: 'offline' });
+          const target = sessions.get(to);
+          if (!target || target.state !== 'ok') { logMissedCall(s.id, to); return send(s, { t: 'ring-end', to, why: 'offline' }); }
+          if (!s.call) joinCall(s, newCall());
+          if (target.call === s.call) return;
+          ring(s.call, s.id, to);
+          break;
+        }
+        case 'join': {
+          const c = calls.get(m.call);
+          if (!c) return send(s, { t: 'call-fail', error: 'That call has ended.' });
+          joinCall(s, c);
+          break;
+        }
+        case 'answer': {
+          const key = `${m.call}|${s.id}`;
+          const r = rings.get(key);
+          if (!r) { if (m.accept) send(s, { t: 'call-fail', error: 'That call has ended.' }); return; }
+          if (!m.accept) return endRing(key, 'declined');
+          const c = calls.get(r.call);
+          if (c) joinCall(s, c);
+          break;
+        }
+        case 'cancel-ring': {
+          const key = `${s.call}|${m.to}`;
+          if (rings.has(key)) endRing(key, 'ended');
+          break;
+        }
+        case 'leave': leaveCall(s); break;
+        case 'relay': {
+          const t = sessions.get(m.to);
+          if (t && t.state === 'ok' && s.call && t.call === s.call) send(t, { t: 'relay', from: s.id, data: m.data });
+          break;
+        }
+        case 'bcast': {
+          const c = s.call && calls.get(s.call);
+          if (!c) return;
+          const fid = m.data && m.data.k === 'chat' && m.data.file && m.data.file.fid;
+          if (fid) grant(fid, s.id, [...c.members]);
+          for (const id of c.members) if (id !== s.id) sendTo(id, { t: 'bcast', from: s.id, data: m.data });
+          break;
+        }
+        case 'dm': {
+          const to = m.to;
+          if (to === s.id || !approvedMember(to)) return;
+          if (typeof m.ct !== 'string' || m.ct.length > MAX_DM_CT || typeof m.iv !== 'string' || m.iv.length > 32) return;
+          if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) return;
+          if (m.fid) grant(m.fid, s.id, [to]);
+          const msg = { mid: m.mid, from: s.id, to, ts: 0, iv: m.iv, ct: m.ct };
+          // remembered so deleting the message also deletes its file
+          if (m.fid && (fileOf(m.fid) || {}).owner === s.id) msg.fid = m.fid;
+          storeDm(msg);
+          send(s, { t: 'dm', m: msg });
+          sendTo(to, { t: 'dm', m: msg });
+          break;
+        }
+        case 'dm-del': { // people can delete their own messages, for both sides
+          if (!isId(m.with) || typeof m.mid !== 'string') return;
+          const k = convKey(s.id, m.with);
+          const list = db.convs.get(k) || [];
+          const i = list.findIndex((x) => x.mid === m.mid && x.from === s.id);
+          if (i < 0) return;
+          const [gone] = list.splice(i, 1);
+          db.saveConv(k);
+          if (gone.fid && (fileOf(gone.fid) || {}).owner === s.id) dropFile(gone.fid);
+          send(s, { t: 'dm-del', with: m.with, mid: m.mid });
+          sendTo(m.with, { t: 'dm-del', with: s.id, mid: m.mid });
+          break;
+        }
+        case 'file-del': { // a deleted call chat message takes its file with it
+          const f = fileOf(m.fid);
+          if (f && f.owner === s.id && f.done) dropFile(m.fid);
+          break;
+        }
+        case 'history': {
+          if (!isId(m.with)) return;
+          const list = db.convs.get(convKey(s.id, m.with)) || [];
+          let end = list.length;
+          if (m.before) while (end > 0 && list[end - 1].ts >= m.before) end--;
+          const limit = Math.min(Math.max(+m.limit || 50, 1), 200);
+          const start = Math.max(0, end - limit);
+          send(s, { t: 'history', with: m.with, msgs: list.slice(start, end), more: start > 0, before: m.before || null });
+          break;
+        }
+        case 'read': {
+          if (!isId(m.with) || !Number.isFinite(m.ts)) return;
+          const r = S.reads[s.id] || (S.reads[s.id] = {});
+          if (!(r[m.with] >= m.ts)) { r[m.with] = m.ts; db.saveState(); }
+          break;
+        }
+        case 'up': upload(s, m, bin); break;
+        case 'upd-get': streamUpdate(s, m.platform, m.version); break;
+        case 'get': streamFile(s, m.fid); break;
+
+        // ---- host only
+        case 'approve': {
+          if (s.id !== ownerId || !isId(m.id)) return;
+          const p = sessions.get(m.id);
+          if (!p || p.state !== 'pending') return;
+          if (m.allow) {
+            S.members[p.id] = { id: p.id, pub: p.pubB64, name: p.name, avatar: p.avatar, status: 'approved', added: Date.now() };
+            goOnline(p);
+          } else {
+            S.members[p.id] = { id: p.id, pub: p.pubB64, name: p.name, status: 'blocked', added: Date.now() };
+            send(p, { t: 'blocked' });
+            p.ws.close(4005, 'blocked');
+            dropSession(p);
+          }
+          db.saveState();
+          pushAdmin();
+          break;
+        }
+        case 'remove': { // also used to unblock: a removed person can ask again
+          if (s.id !== ownerId || !isId(m.id) || m.id === ownerId || !Object.hasOwn(S.members, m.id)) return;
+          delete S.members[m.id];
+          db.saveState();
+          const p = sessions.get(m.id);
+          if (p) { send(p, { t: 'removed' }); p.ws.close(4006, 'removed'); dropSession(p); }
+          pushAdmin();
+          pushRoster();
+          break;
+        }
+      }
+    }
+
+    // ---- connections
+    wss.on('connection', (ws) => {
+      const s = { ws, state: 'hello', id: null, keys: null, sendSeq: 0, recvSeq: 0, call: null };
+      ws.isAlive = true;
+      ws.on('pong', () => (ws.isAlive = true));
+      const authTimer = setTimeout(() => { if (!s.keys) ws.close(4001, 'handshake timeout'); }, 10000);
+
+      ws.on('message', (raw, isBinary) => {
+        try {
+          if (s.state === 'hello' || s.state === 'auth') {
+            if (isBinary) return ws.close(4002, 'protocol');
+            const m = JSON.parse(raw);
+            if (s.state === 'hello' && m.t === 'hello') {
+              s.pub = P.rawKey(m.pub); s.cEph = P.rawKey(m.eph);
+              if (!s.pub || !s.cEph) return ws.close(4002, 'bad key');
+              s.pubB64 = s.pub.toString('base64');
+              const eph = crypto.createECDH('prime256v1');
+              eph.generateKeys();
+              const nonce = crypto.randomBytes(32);
+              const sEph = eph.getPublicKey();
+              const ss = skey.computeSecret(s.pub), ee = eph.computeSecret(s.cEph);
+              s.th = P.transcript(s.pub, s.cEph, sPub, sEph, nonce);
+              s.pendingKeys = P.sessionKeys(ss, ee, s.th);
+              s.state = 'auth';
+              ws.send(JSON.stringify({ t: 'challenge', v: 2, pub: sPub.toString('base64'), eph: sEph.toString('base64'), nonce: nonce.toString('base64') }));
+            } else if (s.state === 'auth' && m.t === 'auth') {
+              const want = P.proof(s.pendingKeys.mac, 'client', s.th);
+              const got = Buffer.from(String(m.proof || ''), 'base64');
+              if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return ws.close(4003, 'bad proof');
+              s.keys = s.pendingKeys;
+              s.state = 'login';
+              clearTimeout(authTimer);
+              ws.send(JSON.stringify({ t: 'ok', proof: P.proof(s.keys.mac, 'server', s.th).toString('base64') }));
+            } else ws.close(4002, 'protocol');
+            return;
+          }
+          if (!isBinary || !s.keys) return ws.close(4002, 'protocol');
+          let frame;
+          try { frame = P.open(s.keys.c2s, s.recvSeq++, raw); } catch { return ws.close(4007, 'bad frame'); }
+          const { msg, bin } = frame;
+          if (s.state === 'login') { if (msg.t === 'login') login(s, msg); return; }
+          if (s.state === 'ok') handle(s, msg, bin);
+        } catch (e) {
+          console.error('server: message failed', e);
+          ws.close(4002, 'protocol');
+        }
+      });
+      ws.on('close', () => { clearTimeout(authTimer); dropSession(s); });
+      ws.on('error', () => {});
+    });
+
+    const heartbeat = setInterval(() => {
+      for (const ws of wss.clients) {
+        if (!ws.isAlive) { ws.terminate(); continue; }
+        ws.isAlive = false;
+        ws.ping();
+      }
+    }, 15000);
+
+    // STUN on the same port number (UDP), see stun.js
+    const stun = startStun(port, (e) => console.warn(`STUN on UDP ${port} unavailable:`, e.message));
+    wss.on('listening', () => resolve({
+      port,
+      setOwner,
+      publishUpdate,
+      updates: () => ({ ...updates }),
+      close: () => {
+        clearInterval(heartbeat);
+        for (const r of rings.values()) clearTimeout(r.timer);
+        for (const ws of wss.clients) ws.terminate();
+        wss.close();
+        stun.then((x) => x.close());
+        db.flush();
+      },
+    }));
+    wss.on('error', reject);
+  });
+}
+
+module.exports = { startServer, MAX_FILE };

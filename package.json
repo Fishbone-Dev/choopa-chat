@@ -1,0 +1,67 @@
+{
+  "name": "choopa-chat",
+  "version": "2.3.2",
+  "description": "Choopa Chat: calls, messages and screen sharing",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win portable nsis --x64",
+    "dist:linux": "electron-builder --linux AppImage",
+    "vendor": "D=node_modules/@sapphi-red/web-noise-suppressor/dist && cp $D/rnnoise/workletProcessor.js src/renderer/vendor/rnnoise-worklet.js && cp $D/gtcrn/workletProcessor.js src/renderer/vendor/gtcrn-worklet.js && cp $D/rnnoise_simd.wasm $D/gtcrn.wasm src/renderer/vendor/",
+    "install:linux": "electron-builder --linux AppImage && cp dist/ChoopaChat-$npm_package_version.AppImage ~/Applications/.ChoopaChat.AppImage.new && chmod +x ~/Applications/.ChoopaChat.AppImage.new && mv -f ~/Applications/.ChoopaChat.AppImage.new ~/Applications/ChoopaChat.AppImage",
+    "test": "tests/run.sh"
+  },
+  "type": "commonjs",
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@sapphi-red/web-noise-suppressor": "^0.4.2",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "Choopa Chat",
+  "build": {
+    "appId": "local.choopachat.app",
+    "productName": "Choopa Chat",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "ChoopaChat-${version}-portable.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "artifactName": "ChoopaChat-Setup-${version}.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Network",
+      "icon": "build/icon.png",
+      "desktop": {
+        "entry": {
+          "Name": "Choopa Chat",
+          "StartupWMClass": "choopa-chat"
+        }
+      },
+      "artifactName": "ChoopaChat-${version}.${ext}"
+    },
+    "directories": {
+      "output": "dist"
+    }
+  },
+  "author": "",
+  "desktopName": "choopa-chat.desktop",
+  "license": "GPL-3.0-only"
+}
