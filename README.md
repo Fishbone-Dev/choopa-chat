@@ -15,15 +15,18 @@ make install    # build the AppImage and add Choopa Chat to the app menu
 
 ## Setting up (once)
 **Host (the PC that is always on):**
-1. Make a free DuckDNS name at https://www.duckdns.org (e.g. `choopa.duckdns.org`) and, before
-   building, put it in `src/config.local.json` so friends' apps know where to connect:
-   `{ "server": "choopa.duckdns.org", "port": 47800 }` (git ignores this file).
+1. Make a free DuckDNS name at https://www.duckdns.org (e.g. `choopa.duckdns.org`), or use your
+   public IP if it doesn't change.
 2. Forward port **47800, TCP and UDP**, on your router to this PC, and allow it in the PC's firewall.
-3. Open Choopa Chat, tick **This PC is the server**, and in Settings → Connection enter the DuckDNS
-   domain and token. The app keeps the name pointing at your home IP while it runs.
+3. Open Choopa Chat, pick **Host on this PC** and enter that DuckDNS name or IP. To keep a DuckDNS
+   name pointing at your home IP, add its token in Settings → Connection.
 
-**Friends:** install, type a name, done. The host gets a popup "X wants to join" with a code;
-the friend's screen shows the same code. Click **Let them in** and they're in for good.
+**Friends:** install, type a name, pick **Join a server** and enter the host's DuckDNS name or IP.
+The host gets a popup "X wants to join" with a code; the friend's screen shows the same code.
+Click **Let them in** and they're in for good.
+
+To skip typing the address, build it into your own copy: create `src/config.local.json` with
+`{ "server": "choopa.duckdns.org", "port": 47800 }` before building (git ignores this file).
 
 The host's PC has to be on (Choopa Chat open or in the tray) for anyone to message or call.
 

@@ -20,7 +20,7 @@ if [ "$1" = "--inside" ]; then
   exec > >(cat >> "$log") 2>&1
 fi
 
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server messaging missed-call call noise join-reliability)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server setup messaging missed-call call noise join-reliability)
 
 run_tests() {
   local fail=0

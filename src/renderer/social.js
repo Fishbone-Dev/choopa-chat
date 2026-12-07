@@ -67,6 +67,10 @@ async function onNet(m, bin) {
       for (const [id, x] of Object.entries(m.missed || {})) if (x && x.ts > (seen[id] || 0)) S.missed.set(id, { n: +x.n || 1, ts: +x.ts });
       Convs.clear(); // pick up whatever arrived while we were away
       Net.setStatus('online');
+      // Keep the address that worked, so it doesn't depend on one built into the app
+      if (!store.get('hosting', false) && !store.get('server', '') && S.config.server) {
+        store.set('server', S.config.port && S.config.port !== DEFAULT_PORT ? `${S.config.server}:${S.config.port}` : S.config.server);
+      }
       // Picture or name changed while we waited for approval: the server didn't take it then
       const mine = m.users.find((u) => u.id === S.me.id);
       if (mine && mine.name !== S.me.name) Net.send({ t: 'profile', name: S.me.name });
@@ -634,8 +638,10 @@ async function renderHostSettings() {
   $('#set-server').value = store.get('server', '');
   $('#server-hint').textContent = S.config.server
     ? `Leave empty to use ${S.config.server} (built in, port ${S.config.port || DEFAULT_PORT}). If the host uses another port, enter address:port.`
-    : 'Ask the host for their address.';
+    : "The IP address or DuckDNS name of the host's PC. Add :port if it isn't 47800.";
   $('#set-port').value = store.get('hostPort', S.config.port || DEFAULT_PORT);
+  $('#set-public').value = store.get('publicAddr', '');
+  $('#set-public').placeholder = S.config.server || 'name.duckdns.org or your public IP';
   $('#set-dd-domain').value = store.get('ddDomain', '');
   $('#set-dd-domain').placeholder = S.config.server ? `${S.config.server} (built in)` : 'name.duckdns.org';
   $('#set-dd-token').value = store.get('ddToken', '');
@@ -643,7 +649,7 @@ async function renderHostSettings() {
   const dd = st.duckdns || {};
   const lines = [];
   if (hosting) {
-    lines.push(st.running ? `Server running on port ${st.port}. Forward TCP ${st.port} on your router to this PC.` : 'Server not running.');
+    lines.push(st.running ? `Server running on port ${st.port}. Forward port ${st.port} (TCP and UDP) on your router to this PC.` : 'Server not running.');
     if (dd.state === 'ok') lines.push(`DuckDNS updated: points to ${dd.ip || 'this PC'} (${new Date(dd.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`);
     else if (dd.state === 'error') lines.push('DuckDNS: ' + dd.error);
     else if (dd.state === 'updating') lines.push('DuckDNS: updating…');
@@ -704,28 +710,44 @@ async function applyConnection() {
 }
 
 // ---------------------------------------------------------------- first run
+let setupMode = 'join';
 function showSetup() {
   $('#setup').classList.add('active');
   $('#main').classList.remove('active');
   $('#setup-name').value = S.me.name;
-  $('#setup-server').placeholder = S.config.server ? `${S.config.server} (built in)` : 'name.duckdns.org';
-  $('#setup-server-row span').textContent = S.config.server ? 'Server address (optional)' : 'Server address';
-  const sync = () => $('#setup-server-row').classList.toggle('hidden', $('#setup-host').checked);
-  $('#setup-host').onchange = sync;
-  sync();
+  // A build with an address built in fills it in; otherwise it has to be typed
+  if (S.config.server) {
+    const builtIn = S.config.port && S.config.port !== DEFAULT_PORT ? `${S.config.server}:${S.config.port}` : S.config.server;
+    $('#setup-server').value ||= builtIn;
+    $('#setup-public').value ||= S.config.server;
+  }
+  setSetupMode(setupMode);
   renderAvatarPickers();
   setTimeout(() => $('#setup-name').focus(), 0);
+}
+function setSetupMode(mode) {
+  setupMode = mode;
+  $$('#setup-mode .tab').forEach((t) => t.classList.toggle('active', t.dataset.mode === mode));
+  $('#setup-join').classList.toggle('hidden', mode !== 'join');
+  $('#setup-hosting').classList.toggle('hidden', mode !== 'host');
+  $('#setup-error').textContent = '';
 }
 function finishSetup() {
   const name = $('#setup-name').value.trim();
   const err = $('#setup-error');
   if (!name) return (err.textContent = 'Enter your name.');
-  const host = $('#setup-host').checked;
-  const server = $('#setup-server').value.trim();
-  if (!host && !S.config.server && !server) return (err.textContent = "Enter the host's address.");
+  const host = setupMode === 'host';
+  const input = host ? $('#setup-public') : $('#setup-server');
+  const addr = cleanAddress(input.value);
+  if (!input.value.trim()) return (err.textContent = host ? "Enter this PC's public address (a DuckDNS name or IP)." : "Enter the host's address (a DuckDNS name or IP).");
+  if (!addr) return (err.textContent = "That doesn't look like an IP address or a DuckDNS name.");
+  input.value = addr;
   store.set('name', name);
   store.set('hosting', host);
-  if (server) store.set('server', server);
+  if (host) {
+    store.set('publicAddr', addr);
+    if (/\.duckdns\.org$/i.test(addr.replace(/:\d+$/, ''))) store.set('ddDomain', addr.replace(/:\d+$/, ''));
+  } else store.set('server', addr);
   S.me.name = name;
   start();
 }
@@ -742,6 +764,7 @@ async function start() {
 // ---------------------------------------------------------------- wiring
 function wireSocial() {
   $('#setup-go').onclick = finishSetup;
+  $$('#setup-mode .tab').forEach((t) => (t.onclick = () => setSetupMode(t.dataset.mode)));
   $$('#setup input').forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') finishSetup(); }));
   $('#setup-name').addEventListener('input', renderAvatarPickers);
 
@@ -785,12 +808,20 @@ function wireSocial() {
   $('#host-apply').onclick = () => {
     const port = +$('#set-port').value;
     if (!(port >= 1024 && port <= 65535)) return toast('Pick a port between 1024 and 65535.', true);
+    const pub = $('#set-public').value.trim();
+    if (pub && !cleanAddress(pub)) return toast("The public address doesn't look like an IP address or a DuckDNS name.", true);
     store.set('hostPort', port);
+    store.set('publicAddr', pub ? cleanAddress(pub) : '');
     store.set('ddDomain', $('#set-dd-domain').value.trim());
     store.set('ddToken', $('#set-dd-token').value.trim());
     applyConnection();
   };
-  $('#server-apply').onclick = () => { store.set('server', $('#set-server').value.trim()); applyConnection(); };
+  $('#server-apply').onclick = () => {
+    const v = $('#set-server').value.trim();
+    if (v && !cleanAddress(v)) return toast("That doesn't look like an IP address or a DuckDNS name.", true);
+    store.set('server', v ? cleanAddress(v) : '');
+    applyConnection();
+  };
   $('#set-server').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#server-apply').click(); });
 }
 

@@ -28,11 +28,20 @@
       <button type="button" class="link avatar-remove hidden">Remove picture</button>
     </div>
 
-    <label class="field hidden" id="setup-server-row">
+    <div id="setup-mode" class="seg-control">
+      <button type="button" class="tab active" data-mode="join">Join a server</button>
+      <button type="button" class="tab" data-mode="host">Host on this PC</button>
+    </div>
+    <label class="field" id="setup-join">
       <span>Server address</span>
-      <input id="setup-server" placeholder="name.duckdns.org" autocomplete="off">
+      <input id="setup-server" placeholder="name.duckdns.org or 203.0.113.5" autocomplete="off" spellcheck="false">
+      <small class="hint2">The IP address or DuckDNS name of the host's PC. Add <b>:port</b> if it isn't 47800.</small>
     </label>
-    <label class="switch"><input id="setup-host" type="checkbox"><i></i> This PC is the server (I'm the host)</label>
+    <label class="field hidden" id="setup-hosting">
+      <span>This PC's public address</span>
+      <input id="setup-public" placeholder="name.duckdns.org or your public IP" autocomplete="off" spellcheck="false">
+      <small class="hint2">What your friends type to reach you. Forward port 47800 (TCP and UDP) on your router to this PC.</small>
+    </label>
 
     <button id="setup-go" class="primary big">Continue</button>
     <p id="setup-error" class="error"></p>
@@ -250,6 +259,7 @@
       <small id="server-hint" class="hint2"></small>
     </div>
     <div id="host-fields" class="hidden">
+      <label class="field"><span>Public address</span><input id="set-public" placeholder="name.duckdns.org or your public IP" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span>Port</span><input id="set-port" type="number" min="1024" max="65535"></label>
       <label class="field"><span>DuckDNS domain</span><input id="set-dd-domain" placeholder="choopa.duckdns.org" autocomplete="off"></label>
       <label class="field"><span>DuckDNS token</span><input id="set-dd-token" type="password" placeholder="from duckdns.org, after signing in" autocomplete="off"></label>

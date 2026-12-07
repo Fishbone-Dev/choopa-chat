@@ -18,9 +18,8 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 function iceServers() {
   let addr;
   if (store.get('hosting', false)) {
-    let name = String(store.get('ddDomain', '') || S.config.server || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    if (name && !name.includes('.')) name += '.duckdns.org';
-    addr = name ? `${name}:${store.get('hostPort', S.config.port || DEFAULT_PORT)}` : null;
+    const name = cleanAddress(store.get('publicAddr', '') || store.get('ddDomain', '') || S.config.server || '');
+    addr = name ? `${name.replace(/:\d+$/, '')}:${store.get('hostPort', S.config.port || DEFAULT_PORT)}` : null;
   } else {
     const u = Net.url || serverUrl();
     addr = u ? u.replace(/^wss?:\/\//, '') : null;
@@ -1149,6 +1148,30 @@ async function fillDevices() {
 
 // ---------------------------------------------------------------- addresses
 // "host", "host:port", "[ipv6]:port" or a ws:// URL → ws://host:port
+// What people type as a server address: an IPv4/IPv6 address or a host name,
+// optionally with :port. A bare name like "choopa" means choopa.duckdns.org.
+// Returns the tidied address, or null if it isn't one.
+function cleanAddress(a) {
+  a = String(a || '').trim().toLowerCase().replace(/^(wss?|https?):\/\//, '').replace(/\/.*$/, '');
+  if (!a) return null;
+  let host = a, port = '';
+  const m6 = a.match(/^\[([0-9a-f:.]+)\](?::(\d+))?$/);
+  if (m6) { host = m6[1]; port = m6[2] || ''; }
+  else if (/^[0-9a-f:]+$/.test(a) && (a.match(/:/g) || []).length >= 2) host = a; // bare IPv6
+  else { const m = a.match(/^([^:]+)(?::(\d+))?$/); if (!m) return null; host = m[1]; port = m[2] || ''; }
+  if (port && !(+port >= 1 && +port <= 65535)) return null;
+  const label = '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?';
+  const ipv4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+  let out;
+  if (host.includes(':')) { if (!/^[0-9a-f:.]+$/.test(host) || (host.match(/::/g) || []).length > 1) return null; out = `[${host}]`; }
+  else if (ipv4.test(host)) out = host;
+  else if (/^\d+(\.\d+)*$/.test(host)) return null; // looks like a broken IP
+  else if (new RegExp(`^${label}$`).test(host)) out = host === 'localhost' ? host : `${host}.duckdns.org`;
+  else if (new RegExp(`^(${label}\\.)+[a-z]{2,63}$`).test(host)) out = host;
+  else return null;
+  return port ? `${out}:${port}` : out;
+}
+
 function parseAddress(a, defPort = DEFAULT_PORT) {
   a = String(a || '').trim().replace(/^wss?:\/\//, '').replace(/\/.*$/, '');
   if (!a) return null;
