@@ -116,10 +116,7 @@ const S = {
     floor: store.get('floor', -100),
     agc: store.get('agc', true),
     sounds: store.get('sounds', true),
-    ptt: store.get('ptt', false),             // push to talk instead of voice activity
-    pttKey: store.get('pttKey', null),         // { code, label }: a KeyboardEvent.code or Mouse3/4/5
   },
-  pttHeld: false,
 };
 
 // ---------------------------------------------------------------- bytes
@@ -554,55 +551,12 @@ function setDeafened(d) {
   updateMicTrack();
 }
 // Whether the mic is being sent right now
-const micLive = () => !S.muted && !S.deafened && (!S.settings.ptt || S.pttHeld);
+const micLive = () => !S.muted && !S.deafened;
 function updateMicTrack() {
   if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = micLive();
   for (const p of S.peers.values()) p.applyAudio();
   sendState();
   render();
-}
-
-// ---------------------------------------------------------------- push to talk
-// While on, the mic only sends while the chosen key or mouse button is held (keys
-// are seen while Choopa Chat is the focused window). Holding it isn't "unmuting":
-// the others don't see a mute change, only the speaking ring.
-const PTT_TAIL = 200; // keeps the end of the last word
-let pttTimer = null;
-function setPttHeld(on) {
-  clearTimeout(pttTimer);
-  if (!on && S.pttHeld) { pttTimer = setTimeout(() => { S.pttHeld = false; applyPtt(); }, PTT_TAIL); return; }
-  if (on && !S.pttHeld) { S.pttHeld = true; applyPtt(); }
-}
-function applyPtt() {
-  if (S.micStream) for (const t of S.micStream.getAudioTracks()) t.enabled = micLive();
-  onMicLevel();
-}
-const mouseCode = (b) => ({ 1: 'Mouse3', 3: 'Mouse4', 4: 'Mouse5' })[b];
-function keyLabel(e) {
-  if (e.code.startsWith('Key')) return e.code.slice(3);
-  if (e.code.startsWith('Digit')) return e.code.slice(5);
-  return ({ Backquote: '`', Space: 'Space', CapsLock: 'Caps Lock', ControlLeft: 'Left Ctrl', ControlRight: 'Right Ctrl', AltLeft: 'Left Alt', AltRight: 'Right Alt',
-    ShiftLeft: 'Left Shift', ShiftRight: 'Right Shift', Mouse3: 'Middle mouse', Mouse4: 'Mouse 4', Mouse5: 'Mouse 5' })[e.code] || e.code;
-}
-let pttCapture = null; // set while the settings button waits for a key
-function wirePtt() {
-  const isKey = (code) => S.settings.ptt && S.settings.pttKey && S.settings.pttKey.code === code;
-  const down = (code, e) => {
-    if (pttCapture) { e.preventDefault(); e.stopPropagation(); return pttCapture(code === 'Escape' ? null : { code, label: keyLabel({ code }) }); }
-    if (isKey(code)) setPttHeld(true);
-  };
-  const up = (code) => { if (isKey(code)) setPttHeld(false); };
-  window.addEventListener('keydown', (e) => { if (!e.repeat) down(e.code, e); }, true);
-  window.addEventListener('keyup', (e) => up(e.code), true);
-  window.addEventListener('mousedown', (e) => { const c = mouseCode(e.button); if (c) down(c, e); }, true);
-  window.addEventListener('mouseup', (e) => { const c = mouseCode(e.button); if (c) up(c); }, true);
-  window.addEventListener('blur', () => { if (S.pttHeld) setPttHeld(false); }); // a release we'll never see
-}
-function renderPttSettings() {
-  $$('#set-ptt .tab').forEach((b) => b.classList.toggle('active', (b.dataset.ptt === '1') === !!S.settings.ptt));
-  $('#ptt-row').classList.toggle('hidden', !S.settings.ptt);
-  $('#ptt-key').textContent = pttCapture ? 'Press a key or mouse button…' : S.settings.pttKey ? S.settings.pttKey.label : 'Choose a key';
-  $('#ptt-key').classList.toggle('listening', !!pttCapture);
 }
 
 // ---------------------------------------------------------------- screen share
@@ -1284,20 +1238,6 @@ function wireCall() {
   // settings: devices and voice
   $('#set-mic').onchange = async (e) => { S.settings.micId = e.target.value; store.set('micId', S.settings.micId); if (S.call) await switchMic(); };
   $('#set-out').onchange = async (e) => { S.settings.outId = e.target.value; store.set('outId', S.settings.outId); await applyAllSinks(); };
-  $$('#set-ptt .tab').forEach((b) => b.onclick = () => {
-    S.settings.ptt = b.dataset.ptt === '1'; store.set('ptt', S.settings.ptt);
-    S.pttHeld = false; applyPtt(); renderPttSettings();
-    if (S.settings.ptt && !S.settings.pttKey) $('#ptt-key').click();
-  });
-  $('#ptt-key').onclick = () => {
-    pttCapture = (k) => {
-      pttCapture = null;
-      if (k) { S.settings.pttKey = k; store.set('pttKey', k); }
-      renderPttSettings();
-    };
-    renderPttSettings();
-  };
-  renderPttSettings();
   $$('#set-ns .tab').forEach((b) => {
     b.classList.toggle('active', b.dataset.ns === S.settings.ns);
     b.onclick = async () => {

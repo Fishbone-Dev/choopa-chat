@@ -129,7 +129,6 @@ Each person in the call list has their own volume slider (0–200%; the amber pa
 ## Mic settings (⚙)
 - **Noise suppression:** Off · Standard (Chromium's built-in filter) · Strong (RNNoise AI) · Max (GTCRN AI, more CPU)
 - **Input floor:** a noise gate. All the way left is **Auto**: your mic only sends while you talk, and steady background noise and low hum (fans, pumps) are left out. Or drag it: sound quieter than the line isn't sent. The meter turns green when your voice gets through.
-- **Input mode:** Voice activity, or **Push to talk**: pick a key or mouse button (mouse 4/5 work well) and hold it to talk. It only works while Choopa Chat is the focused window.
 - **Automatic gain:** evens out your volume. Turn it off if the input floor keeps flickering.
 
 ## Shortcuts

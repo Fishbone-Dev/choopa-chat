@@ -680,8 +680,3 @@ button.danger-btn:hover { background: rgba(242, 95, 110, .24); }
 .new-line { display: flex; align-items: center; gap: 8px; margin: 14px 0 2px; color: #f25f6e; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
 .new-line::before { content: ''; flex: 1; height: 1px; background: rgba(242, 95, 110, .55); }
 
-/* push to talk */
-.ptt-row { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 8px; }
-.ptt-row.hidden { display: none; }
-#ptt-key { min-width: 120px; border: 1px solid var(--line-2); font-weight: 650; color: var(--text); }
-#ptt-key.listening { border-color: var(--accent); color: var(--accent); }

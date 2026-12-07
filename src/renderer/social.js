@@ -982,7 +982,6 @@ function wireSocial() {
   S.me.name = store.get('name', '');
   wireCall();
   wireChat();
-  wirePtt();
   wireSocial();
   api().setPrefs({ closeToTray: store.get('closeToTray', true) });
   if (!S.me.name) showSetup(); else start();
