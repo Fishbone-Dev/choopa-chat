@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('choopa', {
   setPrefs: (p) => ipcRenderer.invoke('app:prefs', p),
   listSources: () => ipcRenderer.invoke('sources:list'),
   selectShare: (sel) => ipcRenderer.invoke('share:select', sel),
+  shareAudioMode: () => ipcRenderer.invoke('share:audio-mode'),
   contextMenu: (items, x, y) => ipcRenderer.send('menu', { items, x, y }),
   onMenuPick: (cb) => ipcRenderer.on('menu-pick', (_e, id) => cb(id)),
   update: {

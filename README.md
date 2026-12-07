@@ -42,13 +42,18 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
 
 ## Using it
 - **Friends list** (left): who's online, offline or in a call. Click someone to message them; the
-  phone button calls them, invites them into your call, or joins the call they're in.
+  phone button calls them, invites them into your call, or asks to join the call they're in.
+- **Group chat** (top of the list): one conversation with everyone. People who join the group
+  later only see messages sent after they arrive.
 - **Calls:** the other person's app rings (even from the tray). Decline or let it ring out and the
-  caller is told. Anyone can join a call that's going on (6 people max).
+  caller is told. To join a call that's going on, you ask: anyone in it can let you in or decline
+  (6 people max). Being called or invited lets you straight in.
 - **Missed calls** stay at the top of the friends list and in the conversation until you open it,
   call back or dismiss them.
 - **Messages:** pictures, GIFs, videos and any file up to 100 MB. Use the + button, paste, or drag
   files in. 😀 opens the emoji picker (shift-click picks several).
+- **Reactions:** point at a message and press the smiley, or right-click → Add reaction. Click a
+  reaction under a message to add or take back yours; point at it to see who reacted.
 - **Right-click** for copy / paste, copying or saving pictures, and deleting your own messages
   (deleted for both people, along with any attached file).
 - **Hide the side panels** with the button at their top corner; point at that edge of the window
@@ -56,17 +61,19 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
 - **Sharing your screen:** your own preview only plays while Choopa Chat is the focused window, so
   a shared game doesn't show up twice. Hover it → the eye button hides it for good.
 - **Updates:** the host builds a new version (`npm run dist:win`), then Settings → Connection →
-  "Send out a new version…" and picks `dist/ChoopaChat-Setup-x.y.z.exe`. Everyone else gets an
-  "Update now" button; the app checks the download is really from the host's server, installs it and
-  restarts. (Only the installed app updates itself; the portable exe just shows a notice.)
+  "Send out a new version…" and picks `dist/ChoopaChat-Setup-x.y.z.exe`. Everyone else gets a
+  Download button; the app checks the download is really from the host's server, then waits for
+  "Restart now" (in a call it says "Leave call & restart"). Quitting the app installs it too. (Only the installed
+  app updates itself; the portable exe just shows a notice.)
 - Closing the window keeps the app in the tray so friends can still reach you (Settings → App).
 
 ## Privacy
 - **Audio and video:** encrypted by WebRTC (DTLS-SRTP), straight between PCs.
 - **Connection to the server:** each app has its own key; the connection is encrypted and both
   sides prove who they are. Apps remember the server's key and refuse to connect if it changes.
-- **Direct messages and their files:** end-to-end encrypted between the two people. The host's
-  server stores them so they arrive when you're back online, but can't read them.
+- **Direct messages, the group chat, their files and reactions:** end-to-end encrypted. Only the
+  people in the conversation can read them. The host's server stores them so they arrive when
+  you're back online, but can't read them.
 - **Call chat and call signaling** go through the host's server (encrypted on the wire), and
   aren't stored.
 - **No outside services:** the host's server also does STUN (finding a direct path through home
@@ -74,7 +81,7 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
   DuckDNS, which keeps the host's name pointing at its IP.
 
 ## System audio when sharing
-- **Windows:** captures system audio and asks Chromium to leave out Choopa Chat's own call audio. If Windows doesn't support that, the app shows a warning (others could then hear an echo of themselves).
+- **Windows:** captures system audio without Choopa Chat's own sound (needs Windows 10 22H2 or newer). On older Windows the app shows a warning: others could then hear an echo of themselves.
 - **Linux (PipeWire):** while you share, Choopa Chat creates a virtual output "Choopa-Share" and makes it the default. Other apps play into it, and you still hear them through a loopback. Call audio goes straight to your real speakers, so it isn't captured. Everything is restored when sharing stops.
 
 ## Volume

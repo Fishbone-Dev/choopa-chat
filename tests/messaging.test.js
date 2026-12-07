@@ -150,6 +150,17 @@ H.app.whenReady().then(async () => {
   check('Update downloads and passes the signature check', await waitFor(alex, `Updater.state === 'ready'`, 15000));
   const dl = path.join(os.tmpdir(), 'ChoopaChat-update-99.0.0.AppImage');
   check('…and arrives intact', fs.existsSync(dl) && fs.readFileSync(dl).equals(fake));
+  const bar = (w) => run(w, `(() => { const b = document.querySelector('#update-bar'); return b.classList.contains('hidden') ? 'hidden' : b.textContent + ' [' + [...b.querySelectorAll('button')].map(x => x.textContent).join(',') + ']'; })()`);
+  check('It waits for a restart instead of restarting by itself', (await bar(alex)).includes('Restart now') && await run(alex, `Updater.state === 'ready'`), await bar(alex));
+  await H.call(alex, 'Sam'); await H.answer(sam);
+  await sleep(300);
+  check('During a call, restarting says it leaves the call', (await bar(alex)).includes('[Leave call & restart,Later]') && (await bar(alex)).includes('takes you out of the call'), await bar(alex));
+  await H.click(alex, '#update-bar .up-btns button.primary');
+  check('…and pressing it leaves the call before restarting', await waitFor(alex, '!S.call') && await waitFor(sam, '!S.call'));
+  await waitFor(alex, `Updater.state === 'ready'`); // tests don't really install, so it's back to ready
+  check('Outside a call it\'s a plain restart again', await waitFor(alex, `document.querySelector('#update-bar').textContent.includes('Restart now')`), await bar(alex));
+  await H.click(alex, '#update-bar .up-btns button.ghost'); await sleep(300);
+  check('"Later" hides it', (await bar(alex)) === 'hidden');
   fs.rmSync(dl, { force: true });
   // Someone swaps the file and its hash, but can't sign it
   const updBin = path.join(H.app.getPath('userData'), 'server', 'updates', 'linux.bin');

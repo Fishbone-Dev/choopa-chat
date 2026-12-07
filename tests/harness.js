@@ -104,8 +104,19 @@ async function answer(w, wait = 4000) {
   await run(w, 'answerCall(true)');
   await sleep(wait);
 }
+// Asks to join `name`'s call; someone in it lets them in (a rung person joins directly)
 async function joinCallOf(w, name, wait = 4000) {
-  await run(w, `joinCallId(S.users.get(${JSON.stringify(await idOf(w, name))}).call)`);
+  const callId = await run(w, `S.users.get(${JSON.stringify(await idOf(w, name))}).call`);
+  await run(w, `joinCallId(${JSON.stringify(callId)})`);
+  await sleep(500);
+  if (await run(w, '!!S.knock')) {
+    const me = await run(w, 'S.me.id');
+    for (const o of BrowserWindow.getAllWindows()) {
+      if (o === w || !(await run(o, `S.call === ${JSON.stringify(callId)}`))) continue;
+      await run(o, `answerKnock(${JSON.stringify(me)}, true)`);
+      break;
+    }
+  }
   await sleep(wait);
 }
 const leave = (w) => run(w, 'leaveCall()');

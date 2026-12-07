@@ -31,8 +31,15 @@ let tray = null;
 const TEST = !!process.env.CHOOPA_TEST; // set by tests/harness.js
 let server = null;
 let quitting = false;
+let sessionEnding = false;
 let prefs = { closeToTray: true };
 let pendingShare = null; // { sourceId, audio }
+let shareAudioMode = null; // how the last share's system audio was captured
+// Windows 10 22H2 (build 19045) and later can capture system audio without this
+// app's own sound, so people in the call don't hear themselves in a share.
+// Chromium calls this device "loopbackWithoutChrome"; Electron accepts it but
+// doesn't document it.
+const WIN_LOOPBACK_WITHOUT_SELF = process.platform === 'win32' && Number(os.release().split('.').pop()) >= 19045;
 const startHidden = process.argv.includes('--hidden');
 
 // One copy at a time: opening it again just shows the running one
@@ -61,6 +68,8 @@ function createWindow() {
   win.loadURL('app://choopa/index.html');
 
   // Closing the window keeps the app running in the tray, so friends can still call
+  // Windows is shutting down: no time to run an installer (see before-quit)
+  win.on('query-session-end', () => { sessionEnding = true; });
   win.on('close', (e) => {
     if (!quitting && prefs.closeToTray && tray) { e.preventDefault(); win.hide(); }
   });
@@ -126,8 +135,14 @@ function setupSession(ses) {
       const result = { video: source };
       // System audio loopback is supported by Chromium on Windows.
       // On Linux we use our own PipeWire routing instead (see linux-audio.js).
-      if (choice && choice.audio && process.platform === 'win32') result.audio = 'loopback';
-      callback(result);
+      if (choice && choice.audio && process.platform === 'win32') result.audio = WIN_LOOPBACK_WITHOUT_SELF ? 'loopbackWithoutChrome' : 'loopback';
+      try { callback(result); }
+      catch (e) {
+        if (result.audio !== 'loopbackWithoutChrome') throw e;
+        result.audio = 'loopback';
+        callback(result);
+      }
+      shareAudioMode = result.audio || null;
     } catch (e) {
       console.error('display media handler failed', e);
       callback({});
@@ -145,6 +160,9 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
   quitting = true;
+  // A downloaded update nobody restarted for. Not while Windows shuts down: a
+  // half-run installer would break the install; it's offered again next time.
+  if (!sessionEnding) applyUpdate(false);
   linuxAudio.teardown();
   duckdns.stop();
   if (server) server.close();
@@ -213,7 +231,8 @@ ipcMain.handle('update:publish', async () => {
 });
 
 // Everyone: download (chunks come from the page, which holds the connection),
-// check the hash and the server's signature, then install and restart.
+// check the hash and the server's signature. The person restarts into it when it
+// suits them; if they never do, it's put in place when the app quits.
 // The installed app, not the portable exe or a run from source, can update itself.
 function canSelfUpdate() {
   if (process.env.CHOOPA_TEST_UPDATES) return true;
@@ -261,20 +280,28 @@ ipcMain.handle('update:finish', (_e, serverPub) => {
   upd.ready = true;
   return { ok: true, file: upd.file };
 });
-ipcMain.handle('update:install', () => {
+// Puts the downloaded update in place; with `restart` the new version starts right away
+function applyUpdate(restart) {
   if (!upd || !upd.ready || !canSelfUpdate() || process.env.CHOOPA_TEST_UPDATES) return false;
   const { file } = upd;
-  if (process.platform === 'win32') {
-    // silent install over this one, then start the new version
-    spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' }).unref();
-  } else {
-    const target = process.env.APPIMAGE;
-    fs.copyFileSync(file, target + '.new');
-    fs.chmodSync(target + '.new', 0o755);
-    fs.renameSync(target + '.new', target);
-    fs.rmSync(file, { force: true });
-    app.relaunch({ execPath: target, args: process.argv.slice(1) });
-  }
+  upd = null;
+  try {
+    if (process.platform === 'win32') {
+      // silent install over this one (it waits for this app to close)
+      spawn(file, ['/S', '--updated', ...(restart ? ['--force-run'] : [])], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      const target = process.env.APPIMAGE;
+      fs.copyFileSync(file, target + '.new');
+      fs.chmodSync(target + '.new', 0o755);
+      fs.renameSync(target + '.new', target);
+      fs.rmSync(file, { force: true });
+      if (restart) app.relaunch({ execPath: target, args: process.argv.slice(1) });
+    }
+  } catch (e) { console.error('update failed', e); return false; }
+  return true;
+}
+ipcMain.handle('update:install', () => {
+  if (!applyUpdate(true)) return false;
   quitting = true;
   setTimeout(() => app.quit(), 300);
   return true;
@@ -315,6 +342,7 @@ ipcMain.handle('sources:list', async () => {
 ipcMain.handle('share:select', (_e, sel) => {
   pendingShare = sel;
 });
+ipcMain.handle('share:audio-mode', () => shareAudioMode);
 
 // Right-click menu. The page says what to show; edit actions use Chromium's own
 // cut/copy/paste, everything else is either done here or handed back to the page.

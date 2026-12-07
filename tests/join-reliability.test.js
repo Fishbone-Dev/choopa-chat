@@ -12,6 +12,8 @@ H.app.whenReady().then(async () => {
   await H.boot(a, 'Host', p, { host: true });
   await H.boot(b, 'Guest', p);
   await H.approve(a, b, 'Guest');
+  // The fake mic is steady noise, which the automatic input floor would learn and cut
+  await run(b, `S.settings.floor = -95; Mic.setFloor(-95); true`);
   await sleep(300);
   for (let i = 1; i <= ROUNDS; i++) {
     await H.call(a, 'Guest');

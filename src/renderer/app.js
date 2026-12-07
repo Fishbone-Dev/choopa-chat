@@ -56,6 +56,7 @@ const I = {
   join: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>',
   msg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5 12.5 20a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg>',
+  people: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.3-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.9c1.7.8 2.7 2.5 3 5.1"/></svg>',
   smile: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
@@ -86,6 +87,7 @@ const S = {
   view: 'empty',      // what the main area shows: 'empty' | 'dm' | 'call'
   dm: null,           // id of the open conversation
   unreadDm: new Map(),
+  knock: null,       // call we're asking to join
   missed: new Map(),   // person id -> { n, ts }: missed calls not yet seen
   admin: { requests: [], members: [] },
   peers: new Map(),
@@ -411,7 +413,7 @@ function sound(kind) {
 }
 
 // ---------------------------------------------------------------- microphone
-// Chain: raw mic → [AI denoiser] → gate (input floor) → MediaStreamDestination.
+// Chain: raw mic → high-pass → [AI denoiser] → gate (input floor) → MediaStreamDestination.
 // The destination's stream is what peers receive; its id never changes, so
 // switching mic / suppression level only swaps nodes inside the chain.
 const NS_LEVELS = {
@@ -426,7 +428,7 @@ const AI = {
 };
 
 const Mic = {
-  ctx: null, dest: null, gate: null, src: null, ai: null, raw: null,
+  ctx: null, dest: null, gate: null, hp: null, hpOut: null, src: null, ai: null, raw: null,
   loaded: new Set(), wasm: {},
   db: -100, open: false,
 
@@ -438,6 +440,11 @@ const Mic = {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
       parameterData: { threshold: S.settings.floor },
     });
+    // Rumble and hum (pumps, fans, desk knocks) sit below voices; 4th-order at 110 Hz
+    const hp = () => new BiquadFilterNode(this.ctx, { type: 'highpass', frequency: 110, Q: Math.SQRT1_2 });
+    this.hp = hp();
+    this.hpOut = hp();
+    this.hp.connect(this.hpOut);
     this.dest = this.ctx.createMediaStreamDestination();
     this.dest.channelCount = 1;
     this.gate.connect(this.dest);
@@ -480,7 +487,9 @@ const Mic = {
     this.raw = raw;
     this.src = this.ctx.createMediaStreamSource(raw);
     this.ai = ai;
-    if (ai) this.src.connect(ai).connect(this.gate); else this.src.connect(this.gate);
+    this.src.connect(this.hp);
+    this.hpOut.disconnect();
+    if (ai) this.hpOut.connect(ai).connect(this.gate); else this.hpOut.connect(this.gate);
     await this.ctx.resume();
     return this.dest.stream;
   },
@@ -616,10 +625,9 @@ async function startShare(sourceId) {
     const tracks = [video];
     const winAudio = disp.getAudioTracks()[0];
     if (winAudio) {
-      try { await winAudio.applyConstraints({ restrictOwnAudio: true }); } catch {}
-      const st = winAudio.getSettings();
-      if (st.restrictOwnAudio !== true) {
-        toast('Heads-up: your screen audio might include the call too, so others could hear an echo of themselves.', true);
+      // Older Windows can only capture everything, call included
+      if ((await api().shareAudioMode()) !== 'loopbackWithoutChrome') {
+        toast('Heads-up: this version of Windows can\'t leave the call out of shared audio, so others may hear themselves. Windows 10 22H2 or newer fixes this.', true);
       }
       tracks.push(winAudio);
     }
@@ -726,6 +734,7 @@ function render() {
   renderControls();
   renderPeople();
   renderStage();
+  if (typeof renderUpdate === 'function') renderUpdate(); // "Restart now" waits until the call ends
 }
 
 function renderControls() {
@@ -1233,7 +1242,7 @@ function wireCall() {
   const floor = $('#set-floor');
   const floorLabel = () => {
     const v = +floor.value;
-    $('#floor-val').textContent = v <= -100 ? 'Off' : v + ' dB';
+    $('#floor-val').textContent = v <= -100 ? 'Auto' : v + ' dB';
     $('#floor-mark').style.left = (v + 100) + '%';
     $('#floor-mark').classList.toggle('hidden', v <= -100);
   };

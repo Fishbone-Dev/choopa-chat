@@ -358,20 +358,144 @@ async function sealDm(to, body) {
   return { iv: b64(iv), ct: b64(ct) };
 }
 async function openDm(m) {
+  if (m.to === GROUP) return openGroupMsg(m);
   const peer = m.from === Me.id ? m.to : m.from;
   if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) m = { ...m, mid: randHex(8) };
   if (!Number.isFinite(m.ts)) m = { ...m, ts: Date.now() };
   // Written by the server, not encrypted: a call nobody answered
   if (m.call === 'missed') return { mid: m.mid, from: m.from, to: m.to, ts: m.ts, text: '', call: 'missed', system: true };
   try {
-    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv), additionalData: dmAad(m.from, m.to) }, await dmKey(peer), unb64(m.ct));
+    const key = await dmKey(peer);
+    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv), additionalData: dmAad(m.from, m.to) }, key, unb64(m.ct));
     const body = JSON.parse(dec.decode(pt));
-    return { mid: m.mid, from: m.from, ts: m.ts, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file) };
+    return { mid: m.mid, from: m.from, ts: m.ts, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file), reacts: await openReacts(m, key) };
   } catch { return { mid: m.mid, from: m.from, ts: m.ts, text: '', broken: true }; }
 }
 
+// ---------------------------------------------------------------- group chat
+// Everyone approved is in it. Each message gets its own key, which the sender
+// wraps for every member with the key the two of them share (the one DMs use),
+// so the server can't read it. People approved later can't read older messages.
+const GROUP = 'group';
+const isId = (s) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
+const msgKeys = new Map(); // group message id -> its key (reactions use it too)
+const gmAad = (mid, from) => enc.encode(`choopa-gm|${mid}|${from}`);
+const gmKeyAad = (mid, from, to) => enc.encode(`choopa-gm-key|${mid}|${from}|${to}`);
+const aesKey = (raw) => subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function sealGroup(mid, body) {
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const key = await aesKey(raw);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: gmAad(mid, Me.id) }, key, enc.encode(JSON.stringify(body)));
+  const keys = {};
+  for (const u of S.users.values()) {
+    try {
+      const kiv = crypto.getRandomValues(new Uint8Array(12));
+      const wk = await subtle.encrypt({ name: 'AES-GCM', iv: kiv, additionalData: gmKeyAad(mid, Me.id, u.id) }, await dmKey(u.id), raw);
+      keys[u.id] = { iv: b64(kiv), k: b64(wk) };
+    } catch {}
+  }
+  msgKeys.set(mid, key);
+  return { iv: b64(iv), ct: b64(ct), keys };
+}
+async function openGroupMsg(m) {
+  const base = { mid: m.mid, from: m.from, ts: Number.isFinite(m.ts) ? m.ts : Date.now(), text: '' };
+  if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) return { ...base, mid: randHex(8), broken: true };
+  try {
+    const raw = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.k.iv), additionalData: gmKeyAad(m.mid, m.from, Me.id) }, await dmKey(m.from), unb64(m.k.k));
+    const key = await aesKey(raw);
+    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv), additionalData: gmAad(m.mid, m.from) }, key, unb64(m.ct));
+    const body = JSON.parse(dec.decode(pt));
+    msgKeys.set(m.mid, key);
+    return { ...base, text: typeof body.text === 'string' ? body.text.slice(0, 4000) : '', file: validFile(body.file), reacts: await openReacts(m, key) };
+  } catch { return { ...base, broken: true }; }
+}
+
+// ---------------------------------------------------------------- reactions
+// Encrypted with the key of the message they're on, so whoever can read the
+// message can see them, and the server can't.
+const reactAad = (mid, by) => enc.encode(`choopa-react|${mid}|${by}`);
+const isEmoji = (e) => typeof e === 'string' && e.length <= 32 && /\p{Extended_Pictographic}/u.test(e) && !/[\p{L}\p{N}<>]/u.test(e.replace(/[#*0-9]\uFE0F?\u20E3/g, ''));
+async function openReact(r, mid, key) {
+  try {
+    if (!r || typeof r.rid !== 'string' || !isId(r.by)) return null;
+    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(r.iv), additionalData: reactAad(mid, r.by) }, key, unb64(r.ct));
+    const e = dec.decode(pt);
+    return isEmoji(e) ? { rid: r.rid, by: r.by, e } : null;
+  } catch { return null; }
+}
+async function openReacts(m, key) {
+  const out = [];
+  for (const r of Array.isArray(m.reacts) ? m.reacts : []) { const x = await openReact(r, m.mid, key); if (x) out.push(x); }
+  return out;
+}
+const reactKey = (convId, mid) => (convId === GROUP ? msgKeys.get(mid) : dmKey(convId));
+async function toggleReact(convId, m, e) {
+  if (!Net.online()) return toast("You're offline right now.", true);
+  if (!m.mid || m.pending || m.broken || m.call) return;
+  const mine = (m.reacts || []).find((r) => r.by === Me.id && r.e === e);
+  if (mine) return Net.send({ t: 'unreact', conv: convId, mid: m.mid, rid: mine.rid });
+  const key = await reactKey(convId, m.mid);
+  if (!key) return;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: reactAad(m.mid, Me.id) }, key, enc.encode(e));
+  Net.send({ t: 'react', conv: convId, mid: m.mid, rid: randHex(8), iv: b64(iv), ct: b64(ct) });
+}
+async function onReact(msg) {
+  const m = conv(msg.conv).msgs.find((x) => x.mid === msg.mid);
+  if (!m) return;
+  const key = await reactKey(msg.conv, msg.mid);
+  const r = key && await openReact(msg.r, msg.mid, key);
+  if (!r) return;
+  m.reacts = (m.reacts || []).filter((x) => x.rid !== r.rid).concat(r);
+  refreshReacts(msg.conv, m);
+}
+function onUnreact(msg) {
+  const m = conv(msg.conv).msgs.find((x) => x.mid === msg.mid);
+  if (!m || !m.reacts) return;
+  m.reacts = m.reacts.filter((x) => x.rid !== msg.rid);
+  refreshReacts(msg.conv, m);
+}
+function refreshReacts(convId, m) {
+  if (S.view !== 'dm' || S.dm !== convId) return;
+  const el = $(`#dm-messages .msg[data-mid="${m.mid}"]`);
+  if (!el) return;
+  const box = $('#dm-messages'), atBottom = scrolledToBottom(box);
+  drawReacts(el, convId, m);
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+// Chips under a message (😂 2) and the button that adds one
+function drawReacts(el, convId, m) {
+  el.querySelector('.reacts')?.remove();
+  if (m.pending || m.broken || m.call || !m.mid) return;
+  if (!el.querySelector('.react-add')) {
+    const add = document.createElement('button');
+    add.className = 'react-add';
+    add.title = 'Add reaction';
+    add.innerHTML = I.smile;
+    add.onclick = (e) => { e.stopPropagation(); Emoji.open(add, (ch) => toggleReact(convId, m, ch)); };
+    el.appendChild(add);
+  }
+  if (!m.reacts || !m.reacts.length) return;
+  const groups = new Map();
+  for (const r of m.reacts) { if (!groups.has(r.e)) groups.set(r.e, []); groups.get(r.e).push(r.by); }
+  const row = document.createElement('div');
+  row.className = 'reacts';
+  for (const [e, by] of groups) {
+    const b = document.createElement('button');
+    b.className = 'react' + (by.includes(Me.id) ? ' mine' : '');
+    b.title = [...new Set(by)].map((id) => (id === Me.id ? 'You' : userName(id))).join(', ');
+    b.innerHTML = '<span class="re"></span><span class="rn"></span>';
+    b.querySelector('.re').textContent = e;
+    b.querySelector('.rn').textContent = new Set(by).size;
+    b.onclick = () => toggleReact(convId, m, e);
+    row.appendChild(b);
+  }
+  el.appendChild(row);
+}
+
 function openConversation(id) {
-  if (!S.users.has(id) || id === S.me.id) return;
+  if (id !== GROUP && (!S.users.has(id) || id === S.me.id)) return;
   S.dm = id;
   showView('dm');
   const c = conv(id);
@@ -388,6 +512,7 @@ function loadHistory(id) {
   Net.send({ t: 'history', with: id, limit: 60, before: c.loaded && oldest ? oldest.ts : undefined });
 }
 async function onHistory(msg) {
+  if (msg.t === 'gm-history') msg = { ...msg, with: GROUP };
   const c = conv(msg.with);
   const got = [];
   for (const m of msg.msgs) got.push(await openDm(m));
@@ -406,7 +531,7 @@ async function onHistory(msg) {
   }
 }
 async function onDm(raw) {
-  const peer = raw.from === Me.id ? raw.to : raw.from;
+  const peer = raw.to === GROUP ? GROUP : raw.from === Me.id ? raw.to : raw.from;
   const m = await openDm(raw);
   const c = conv(peer);
   const i = c.msgs.findIndex((x) => x.mid === m.mid);
@@ -427,16 +552,20 @@ async function onDm(raw) {
       renderNav();
       updateBadge();
       sound('msg');
-      notify(userName(peer), m.text || (m.file ? attachmentLabel(m.file) : 'New message'), () => openConversation(peer));
+      const what = m.text || (m.file ? attachmentLabel(m.file) : 'New message');
+      if (peer === GROUP) notify('Group chat', `${userName(m.from)}: ${what}`, () => openConversation(GROUP));
+      else notify(userName(peer), what, () => openConversation(peer));
       api().attention({});
     }
   }
 }
 function deleteDm(peer, m) {
   if (!Net.online()) return toast("You're offline right now.", true);
-  Net.send({ t: 'dm-del', with: peer, mid: m.mid });
+  if (peer === GROUP) Net.send({ t: 'gm-del', mid: m.mid });
+  else Net.send({ t: 'dm-del', with: peer, mid: m.mid });
 }
 function onDmDel(msg) {
+  if (msg.t === 'gm-del') msg = { ...msg, with: GROUP };
   const c = conv(msg.with);
   const i = c.msgs.findIndex((x) => x.mid === msg.mid);
   if (i < 0) return;
@@ -461,22 +590,27 @@ function markRead(peer, ts) {
 
 function renderDm(scrollDown) {
   const id = S.dm;
-  const u = S.users.get(id);
-  if (!u) return;
-  fillAvatar($('#dm-head .avatar'), u.name, u.avatar);
-  $('#dm-head .dm-name').textContent = u.name;
-  $('#dm-head .dm-status').textContent = statusText(u);
-  $('#dm-head .dot').className = 'dot ' + dotClass(u);
-  renderDmCallButton();
+  const group = id === GROUP;
+  const u = group ? null : S.users.get(id);
+  if (!group && !u) return;
+  renderDmHead();
   const c = conv(id);
   const box = $('#dm-messages');
   box.innerHTML = '';
   const top = document.createElement('div');
   top.className = 'dm-top';
-  if (c.loaded && !c.more) top.innerHTML = `<div class="avatar big"></div><h3></h3><p>This is the start of your messages with ${esc(u.name)}. Only the two of you can read them.</p>`;
-  else if (c.more) top.innerHTML = '<button class="ghost load-more">Load older messages</button>';
+  if (c.loaded && !c.more) {
+    top.innerHTML = `<div class="avatar big"></div><h3></h3><p></p>`;
+    top.querySelector('p').textContent = group
+      ? 'This is the start of the group chat. Everyone here can read it, and nobody else (not even the server). People who join later only see what\'s sent after they arrive.'
+      : `This is the start of your messages with ${u.name}. Only the two of you can read them.`;
+  } else if (c.more) top.innerHTML = '<button class="ghost load-more">Load older messages</button>';
   else top.innerHTML = '<div class="waiting">Loading…</div>';
-  if (top.querySelector('.avatar')) { fillAvatar(top.querySelector('.avatar'), u.name, u.avatar); top.querySelector('h3').textContent = u.name; }
+  if (top.querySelector('.avatar')) {
+    if (group) groupAvatar(top.querySelector('.avatar'));
+    else fillAvatar(top.querySelector('.avatar'), u.name, u.avatar);
+    top.querySelector('h3').textContent = group ? 'Group chat' : u.name;
+  }
   if (top.querySelector('.load-more')) top.querySelector('.load-more').onclick = () => loadHistory(id);
   box.appendChild(top);
   let prev = null;
@@ -491,8 +625,13 @@ function appendDmEl(box, m, prev) {
     box.appendChild(sep);
     prev = null;
   }
-  const el = m.call ? callEntryEl(m) : m.broken ? Object.assign(document.createElement('div'), { className: 'msg system', textContent: "A message couldn't be decrypted." }) : msgEl(m, prev);
+  const el = m.call ? callEntryEl(m) : m.broken ? Object.assign(document.createElement('div'), { className: 'msg system', textContent: "A message couldn't be decrypted." }) : dmMsgEl(m, prev);
   box.appendChild(el);
+  return el;
+}
+function dmMsgEl(m, prev) {
+  const el = msgEl(m, prev);
+  drawReacts(el, S.dm, m);
   return el;
 }
 // "Missed call" line in a conversation
@@ -520,7 +659,7 @@ function appendOrReplaceDm(m) {
   if (old) {
     const c = conv(S.dm);
     const i = c.msgs.findIndex((x) => x.mid === m.mid);
-    old.replaceWith(msgEl(m, i > 0 ? c.msgs[i - 1] : null));
+    old.replaceWith(m.broken || m.call ? appendDmEl(document.createDocumentFragment(), m, i > 0 ? c.msgs[i - 1] : null) : dmMsgEl(m, i > 0 ? c.msgs[i - 1] : null));
   } else {
     const c = conv(S.dm);
     const i = c.msgs.indexOf(m);
@@ -538,8 +677,8 @@ async function sendDmText(text) {
   c.msgs.push(m);
   appendOrReplaceDm(m);
   try {
-    const { iv, ct } = await sealDm(to, { text });
-    Net.send({ t: 'dm', to, mid, iv, ct });
+    if (to === GROUP) Net.send({ t: 'gm', mid, ...(await sealGroup(mid, { text })) });
+    else Net.send({ t: 'dm', to, mid, ...(await sealDm(to, { text })) });
   } catch (e) { toast("Couldn't send that message.", true); }
 }
 async function sendDmFiles(files) {
@@ -554,8 +693,8 @@ async function sendDmFiles(files) {
     try {
       const file = await Files.upload(f, (p) => { const bar = $(`#dm-messages .msg[data-mid="${mid}"] .up-progress i`); if (bar) bar.style.width = Math.round(p * 100) + '%'; });
       m.file = file;
-      const { iv, ct } = await sealDm(to, { text: '', file });
-      Net.send({ t: 'dm', to, mid, iv, ct, fid: file.fid });
+      if (to === GROUP) Net.send({ t: 'gm', mid, fid: file.fid, ...(await sealGroup(mid, { text: '', file })) });
+      else Net.send({ t: 'dm', to, mid, fid: file.fid, ...(await sealDm(to, { text: '', file })) });
     } catch (e) {
       c.msgs.splice(c.msgs.indexOf(m), 1);
       $(`#dm-messages .msg[data-mid="${mid}"]`)?.remove();
@@ -669,6 +808,10 @@ function wireContextMenu() {
         if (url || m.file.fid) add(kindOf(m.file.mime) === 'file' ? 'Save file' : `Save ${kindOf(m.file.mime)}`, () => saveAttachment(m.file, url));
       }
       if (m.text && !String(getSelection()).trim()) { sep(); add('Copy text', { copyText: m.text }); }
+      if (bubble.closest('#dm-messages') && !m.pending && m.mid) {
+        sep();
+        add('Add reaction', () => Emoji.open(bubble.querySelector('.react-add') || bubble, (ch) => toggleReact(S.dm, m, ch)));
+      }
       const mine = bubble.dataset.from === S.me.id;
       if (mine && !m.pending && m.mid) {
         sep();

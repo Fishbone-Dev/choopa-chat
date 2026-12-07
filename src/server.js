@@ -1,8 +1,9 @@
 // Choopa Chat server. Runs inside the host's app (main process).
 // - Lets people in only after the host approves them (see proto.js for the handshake).
 // - Tracks who is online and who is in which call, rings people, relays WebRTC signaling.
-// - Stores direct messages (end-to-end encrypted by the clients, so only ciphertext here)
-//   and uploaded files (also encrypted by the clients) so they reach people who were offline.
+// - Stores direct messages and the group chat (end-to-end encrypted by the clients, so
+//   only ciphertext here) and uploaded files (also encrypted by the clients) so they
+//   reach people who were offline.
 // Audio and video never pass through here: calls are peer-to-peer.
 const { startStun } = require('./stun');
 const { WebSocketServer } = require('ws');
@@ -19,6 +20,9 @@ const MAX_FILE = 100 * 1024 * 1024;
 const FILES_CAP = 5 * 1024 * 1024 * 1024; // oldest files are dropped past this
 const DM_KEEP = 5000;                      // messages kept per conversation
 const MAX_DM_CT = 96 * 1024;
+const MAX_GROUP_KEYS = 64;
+const MAX_REACTS = 60;      // per message
+const MAX_MY_REACTS = 12;   // per person per message
 const NAME_MAX = 32;
 
 const validAvatar = (d) => (typeof d === 'string' && d.length < 150000 && /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(d) ? d : null);
@@ -51,9 +55,11 @@ function makeStore(dir) {
     const m = f.match(/^([0-9a-f]{16}_[0-9a-f]{16})\.json$/);
     if (m) convs.set(m[1], readJson(path.join('dms', f), []));
   }
+  const group = readJson('group.json', []);
   return {
-    state, files, convs,
+    state, files, convs, group,
     saveState: () => later('state.json', () => state),
+    saveGroup: () => later('group.json', () => group),
     saveFiles: () => later('files.json', () => files),
     saveConv: (k) => later(path.join('dms', k + '.json'), () => convs.get(k) || []),
     // Write whatever is still waiting (on shutdown)
@@ -107,6 +113,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
   const sessions = new Map(); // id -> session (pending or online)
   const calls = new Map();    // callId -> { id, members: Set<id> }
   const rings = new Map();    // `${call}|${to}` -> { call, from, to, timer }
+  const knocks = new Map();   // `${call}|${from}` -> { call, from, timer }: asking to join
 
   return new Promise((resolve, reject) => {
     const wss = new WebSocketServer({ port, maxPayload: MAX_FRAME });
@@ -129,6 +136,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
       const callList = [...calls.values()].map((c) => ({
         id: c.id, members: [...c.members],
         ringing: [...rings.values()].filter((r) => r.call === c.id).map((r) => r.to),
+        knocking: [...knocks.values()].filter((k) => k.call === c.id).map((k) => k.from),
       }));
       return { t: 'roster', users, calls: callList };
     }
@@ -212,6 +220,79 @@ function startServer({ port = 47800, dir, ownerPub }) {
       const msg = storeDm({ mid: crypto.randomBytes(8).toString('hex'), from, to, ts: 0, call: 'missed' });
       sendTo(from, { t: 'dm', m: msg });
       sendTo(to, { t: 'dm', m: msg });
+    }
+
+    // ---- group chat
+    // Everyone approved is in it. Each message has its own key, wrapped by the sender
+    // for every member (`keys`: id -> wrapped key); each person only gets their own
+    // copy (`k`). People approved later can't read what was sent before.
+    const forMember = (x, id) => {
+      const k = x.keys && Object.hasOwn(x.keys, id) ? x.keys[id] : null;
+      if (!k) return null;
+      const { keys, ...rest } = x;
+      return { ...rest, to: 'group', k };
+    };
+    function groupUnread(id) {
+      const since = (S.reads[id] || {}).group || 0;
+      let n = 0;
+      for (let i = db.group.length - 1; i >= 0 && db.group[i].ts > since; i--) if (db.group[i].from !== id && forMember(db.group[i], id)) n++;
+      return n;
+    }
+    function groupMsg(s, m) {
+      if (typeof m.ct !== 'string' || m.ct.length > MAX_DM_CT || typeof m.iv !== 'string' || m.iv.length > 32) return;
+      if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) return;
+      if (!m.keys || typeof m.keys !== 'object' || Array.isArray(m.keys)) return;
+      const keys = {};
+      for (const [id, k] of Object.entries(m.keys).slice(0, MAX_GROUP_KEYS)) {
+        if (!approvedMember(id) || !k || typeof k.iv !== 'string' || typeof k.k !== 'string' || k.iv.length > 32 || k.k.length > 128) continue;
+        keys[id] = { iv: k.iv, k: k.k };
+      }
+      if (!keys[s.id]) return;
+      const ids = Object.keys(keys);
+      if (m.fid) grant(m.fid, s.id, ids.filter((id) => id !== s.id));
+      const last = db.group.length ? db.group[db.group.length - 1].ts : 0;
+      const msg = { mid: m.mid, from: s.id, ts: Math.max(Date.now(), last + 1), iv: m.iv, ct: m.ct, keys };
+      if (m.fid && (fileOf(m.fid) || {}).owner === s.id) msg.fid = m.fid;
+      db.group.push(msg);
+      if (db.group.length > DM_KEEP) db.group.splice(0, db.group.length - DM_KEEP);
+      db.saveGroup();
+      for (const id of ids) sendTo(id, { t: 'gm', m: forMember(msg, id) });
+    }
+
+    // ---- reactions (encrypted with the message's key, so just stored and passed on)
+    // Finds the message and who may see it; for a DM, `conv` is the other person.
+    function reactTarget(s, convId, mid) {
+      if (typeof mid !== 'string') return null;
+      if (convId === 'group') {
+        const x = db.group.find((g) => g.mid === mid);
+        if (!x || !forMember(x, s.id)) return null;
+        return { x, save: db.saveGroup, out: Object.keys(x.keys).map((id) => [id, 'group']) };
+      }
+      if (!approvedMember(convId) || convId === s.id) return null;
+      const k = convKey(s.id, convId);
+      const x = (db.convs.get(k) || []).find((d) => d.mid === mid);
+      if (!x || x.call) return null;
+      return { x, save: () => db.saveConv(k), out: [[s.id, convId], [convId, s.id]] };
+    }
+    function react(s, m) {
+      const t = reactTarget(s, m.conv, m.mid);
+      if (!t || typeof m.rid !== 'string' || !/^[0-9a-f]{16}$/.test(m.rid)) return;
+      const list = t.x.reacts || (t.x.reacts = []);
+      if (m.t === 'react') {
+        if (typeof m.iv !== 'string' || m.iv.length > 32 || typeof m.ct !== 'string' || m.ct.length > 200) return;
+        if (list.length >= MAX_REACTS || list.filter((r) => r.by === s.id).length >= MAX_MY_REACTS || list.some((r) => r.rid === m.rid)) return;
+        const r = { rid: m.rid, by: s.id, iv: m.iv, ct: m.ct };
+        list.push(r);
+        t.save();
+        for (const [id, conv] of t.out) sendTo(id, { t: 'react', conv, mid: m.mid, r });
+      } else {
+        const i = list.findIndex((r) => r.rid === m.rid && r.by === s.id);
+        if (i < 0) return;
+        list.splice(i, 1);
+        if (!list.length) delete t.x.reacts;
+        t.save();
+        for (const [id, conv] of t.out) sendTo(id, { t: 'unreact', conv, mid: m.mid, rid: m.rid });
+      }
     }
 
     // ---- files
@@ -332,6 +413,29 @@ function startServer({ port = 47800, dir, ownerPub }) {
       sendTo(to, { t: 'ring', call: callId, from });
       pushRoster();
     }
+    // Joining someone else's call means asking: anyone already in it can let you in.
+    // Being rung (called or invited) is already an invitation, so that joins directly.
+    function knock(s, c) {
+      if (s.call === c.id) return;
+      if (rings.has(`${c.id}|${s.id}`)) return joinCall(s, c);
+      if (c.members.size >= MAX_IN_CALL) return send(s, { t: 'call-fail', error: 'That call is full (6 people max).' });
+      for (const k of [...knocks.keys()]) if (knocks.get(k).from === s.id) endKnock(k, 'cancelled'); // one at a time
+      const key = `${c.id}|${s.id}`;
+      knocks.set(key, { call: c.id, from: s.id, timer: setTimeout(() => endKnock(key, 'timeout'), RING_MS) });
+      for (const id of c.members) sendTo(id, { t: 'knock', call: c.id, from: s.id });
+      pushRoster();
+    }
+    // why: allowed | declined | timeout | cancelled | ended
+    function endKnock(key, why, by) {
+      const k = knocks.get(key);
+      if (!k) return;
+      clearTimeout(k.timer);
+      knocks.delete(key);
+      if (why !== 'cancelled') sendTo(k.from, { t: 'knock-end', call: k.call, why, by });
+      const c = calls.get(k.call);
+      if (why === 'allowed' && c) { const s = sessions.get(k.from); if (s && s.state === 'ok') joinCall(s, c); }
+      pushRoster();
+    }
     function joinCall(s, c) {
       if (s.call === c.id) return;
       if (c.members.size >= MAX_IN_CALL) return send(s, { t: 'call-fail', error: 'That call is full (6 people max).' });
@@ -354,6 +458,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
       if (!c.members.size) {
         calls.delete(c.id);
         for (const [k, r] of [...rings]) if (r.call === c.id) endRing(k, 'ended');
+        for (const [k, x] of [...knocks]) if (x.call === c.id) endKnock(k, 'ended');
       }
       pushRoster();
     }
@@ -371,6 +476,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
       s.state = 'closed';
       if (s.call) leaveCall(s);
       for (const [k, r] of [...rings]) if (r.to === s.id) endRing(k, 'offline');
+      for (const [k, x] of [...knocks]) if (x.from === s.id) endKnock(k, 'cancelled');
       for (const [fid, f] of Object.entries(db.files)) if (f.owner === s.id && !f.done) dropFile(fid);
       const m = S.members[s.id];
       if (m && was === 'ok') { m.seen = Date.now(); db.saveState(); }
@@ -386,7 +492,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
       db.saveState();
       const avatars = {};
       for (const x of Object.values(S.members)) if (x.status === 'approved' && x.avatar) avatars[x.id] = x.avatar;
-      send(s, { ...roster(), t: 'welcome', you: { id: s.id, owner: s.id === ownerId }, unread: unreadFor(s.id), missed: missedFor(s.id), avatars });
+      send(s, { ...roster(), t: 'welcome', you: { id: s.id, owner: s.id === ownerId }, unread: unreadFor(s.id), groupUnread: groupUnread(s.id), missed: missedFor(s.id), avatars });
       pushRoster();
       // After the roster that introduces them, or others would drop the picture of an unknown person
       setImmediate(() => { for (const o of online()) if (o !== s) send(o, { t: 'avatar', id: s.id, d: m.avatar || null }); });
@@ -441,7 +547,17 @@ function startServer({ port = 47800, dir, ownerPub }) {
         case 'join': {
           const c = calls.get(m.call);
           if (!c) return send(s, { t: 'call-fail', error: 'That call has ended.' });
-          joinCall(s, c);
+          knock(s, c);
+          break;
+        }
+        case 'knock-cancel': {
+          for (const [k, x] of [...knocks]) if (x.from === s.id) endKnock(k, 'cancelled');
+          break;
+        }
+        case 'knock-answer': { // someone in the call lets them in, or not
+          const key = `${s.call}|${m.from}`;
+          if (!s.call || !knocks.has(key)) return;
+          endKnock(key, m.allow ? 'allowed' : 'declined', s.id);
           break;
         }
         case 'answer': {
@@ -486,6 +602,18 @@ function startServer({ port = 47800, dir, ownerPub }) {
           sendTo(to, { t: 'dm', m: msg });
           break;
         }
+        case 'gm': groupMsg(s, m); break;
+        case 'react': case 'unreact': react(s, m); break;
+        case 'gm-del': { // people can delete their own group messages
+          if (typeof m.mid !== 'string') return;
+          const i = db.group.findIndex((x) => x.mid === m.mid && x.from === s.id);
+          if (i < 0) return;
+          const [gone] = db.group.splice(i, 1);
+          db.saveGroup();
+          if (gone.fid && (fileOf(gone.fid) || {}).owner === s.id) dropFile(gone.fid);
+          for (const id of Object.keys(gone.keys)) sendTo(id, { t: 'gm-del', mid: m.mid });
+          break;
+        }
         case 'dm-del': { // people can delete their own messages, for both sides
           if (!isId(m.with) || typeof m.mid !== 'string') return;
           const k = convKey(s.id, m.with);
@@ -505,6 +633,14 @@ function startServer({ port = 47800, dir, ownerPub }) {
           break;
         }
         case 'history': {
+          if (m.with === 'group') {
+            const list = db.group.filter((x) => forMember(x, s.id));
+            let end = list.length;
+            if (m.before) while (end > 0 && list[end - 1].ts >= m.before) end--;
+            const limit = Math.min(Math.max(+m.limit || 50, 1), 200);
+            const start = Math.max(0, end - limit);
+            return send(s, { t: 'gm-history', msgs: list.slice(start, end).map((x) => forMember(x, s.id)), more: start > 0, before: m.before || null });
+          }
           if (!isId(m.with)) return;
           const list = db.convs.get(convKey(s.id, m.with)) || [];
           let end = list.length;
@@ -515,7 +651,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
           break;
         }
         case 'read': {
-          if (!isId(m.with) || !Number.isFinite(m.ts)) return;
+          if ((!isId(m.with) && m.with !== 'group') || !Number.isFinite(m.ts)) return;
           const r = S.reads[s.id] || (S.reads[s.id] = {});
           if (!(r[m.with] >= m.ts)) { r[m.with] = m.ts; db.saveState(); }
           break;
@@ -624,6 +760,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
       close: () => {
         clearInterval(heartbeat);
         for (const r of rings.values()) clearTimeout(r.timer);
+        for (const k of knocks.values()) clearTimeout(k.timer);
         for (const ws of wss.clients) ws.terminate();
         wss.close();
         stun.then((x) => x.close());

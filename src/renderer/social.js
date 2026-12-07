@@ -38,7 +38,8 @@ function callAction(u) {
   if (S.call && u.call === S.call) return { label: 'In your call', icon: I.phone, disabled: true };
   if (c && c.ringing.includes(u.id)) return { label: 'Ringing…', icon: I.phone, disabled: true, ringing: true };
   if (S.call) return { label: 'Invite to your call', icon: I.phoneAdd, fn: () => callUser(u.id) };
-  if (u.call) return { label: 'Join their call', icon: I.join, fn: () => joinCallId(u.call) };
+  if (u.call && S.knock === u.call) return { label: 'Asking to join…', icon: I.join, disabled: true, ringing: true };
+  if (u.call) return { label: 'Ask to join their call', icon: I.join, fn: () => joinCallId(u.call) };
   return { label: 'Call', icon: I.phone, fn: () => callUser(u.id) };
 }
 function callButton(u, cls) {
@@ -62,6 +63,7 @@ async function onNet(m, bin) {
       const avatars = m.avatars || {};
       applyRoster(m, avatars);
       S.unreadDm = new Map(Object.entries(m.unread || {}));
+      if (m.groupUnread > 0) S.unreadDm.set(GROUP, m.groupUnread);
       S.missed = new Map();
       const seen = store.get('missedSeen', {});
       for (const [id, x] of Object.entries(m.missed || {})) if (x && x.ts > (seen[id] || 0)) S.missed.set(id, { n: +x.n || 1, ts: +x.ts });
@@ -114,10 +116,14 @@ async function onNet(m, bin) {
       break;
     case 'ring': onRing(m); break;
     case 'ring-end': onRingEnd(m); break;
+    case 'knock': onKnock(m); break;
+    case 'knock-end': onKnockEnd(m); break;
 
-    case 'dm': return onDm(m.m);
-    case 'history': return onHistory(m);
-    case 'dm-del': return onDmDel(m);
+    case 'dm': case 'gm': return onDm(m.m);
+    case 'history': case 'gm-history': return onHistory(m);
+    case 'dm-del': case 'gm-del': return onDmDel(m);
+    case 'react': return onReact(m);
+    case 'unreact': return onUnreact(m);
     case 'up-done': case 'up-fail': case 'chunk': case 'get-fail': return Files.onMsg(m, bin);
     case 'update': return Updater.onOffer(m.u);
     case 'upd-chunk': return Updater.onChunk(m, bin);
@@ -130,7 +136,7 @@ function applyRoster(m, avatars) {
   S.users = new Map(m.users.map((u) => [u.id, { ...u, avatar: avatars ? validAvatar(avatars[u.id]) : (old.get(u.id) || {}).avatar || null }]));
   if (S.users.has(S.me.id)) S.users.get(S.me.id).avatar = S.avatar;
   S.calls = new Map(m.calls.map((c) => [c.id, c]));
-  if (S.dm && !S.users.has(S.dm)) { S.dm = null; if (S.view === 'dm') showView(S.call ? 'call' : 'empty'); }
+  if (S.dm && S.dm !== GROUP && !S.users.has(S.dm)) { S.dm = null; if (S.view === 'dm') showView(S.call ? 'call' : 'empty'); }
   if (S.incoming && !S.calls.has(S.incoming.call)) { S.incoming = null; renderRing(); }
   renderNav();
   if (S.view === 'dm' && S.dm) renderDmHead();
@@ -148,6 +154,7 @@ function onNetClosed() {
   if (Updater.state === 'downloading') Updater.fail('Lost the connection while downloading the update.');
   for (const u of S.users.values()) { u.online = false; u.call = null; }
   S.calls.clear();
+  S.knock = null;
   if (S.call) { endCall(); toast('Lost the connection to the server, so the call ended.', true); }
   if (S.incoming) { S.incoming = null; renderRing(); }
   Tones.stop();
@@ -175,10 +182,35 @@ async function callUser(id) {
   if (!S.call) await prepareMic();
   Net.send({ t: 'call', to: id });
 }
-async function joinCallId(callId) {
-  if (!Net.online()) return;
-  await prepareMic();
+// Asks the people in that call to let us in (the mic starts once we're in)
+function joinCallId(callId) {
+  if (!Net.online() || !callId) return;
+  S.knock = callId;
   Net.send({ t: 'join', call: callId });
+  renderNav();
+}
+function cancelKnock() {
+  if (!S.knock) return;
+  S.knock = null;
+  if (Net.online()) Net.send({ t: 'knock-cancel' });
+  renderNav();
+}
+function onKnockEnd(m) {
+  if (S.knock !== m.call) return;
+  S.knock = null;
+  const why = { declined: `${m.by ? userName(m.by) : 'They'} didn't let you in.`, timeout: 'Nobody answered your request to join.', ended: 'That call ended.' }[m.why];
+  if (why) toast(why, m.why !== 'ended');
+  renderNav();
+}
+// Someone in our call asks to join: the card is drawn from the roster, this adds the sound
+function onKnock(m) {
+  if (m.call !== S.call) return;
+  sound('msg');
+  notify(`${userName(m.from)} wants to join your call`, 'Let them in from Choopa Chat.', () => showView('call'));
+  api().attention({});
+}
+function answerKnock(from, allow) {
+  if (Net.online()) Net.send({ t: 'knock-answer', from, allow });
 }
 async function answerCall(accept) {
   const inc = S.incoming;
@@ -197,6 +229,7 @@ function leaveCall() {
 }
 
 async function onJoined(m) {
+  S.knock = null;
   if (S.call && S.call !== m.call) await endCall({ keepMic: true }); // switched calls
   await prepareMic();
   S.call = m.call;
@@ -227,6 +260,7 @@ async function endCall({ keepMic = false } = {}) {
   if (S.view === 'call') showView(S.dm ? 'dm' : 'empty');
   updateRingback();
   renderNav();
+  renderUpdate();
 }
 
 // Alone in a call nobody is being rung into: hang up instead of sitting there.
@@ -393,11 +427,12 @@ function renderBanner() {
 }
 // ---------------------------------------------------------------- app updates
 // The host's server offers new versions; one click downloads it over the normal
-// connection, checks it against the server's signature, installs it and restarts.
+// connection and checks it against the server's signature. The app then waits for
+// the person to restart (in a call, that leaves the call); quitting also installs it.
 const Updater = {
   info: null,      // { version, platform, can }
   offer: null,     // what the server offers
-  state: 'idle',   // idle | offered | downloading | installing | ready
+  state: 'idle',   // idle | offered | downloading | ready | installing
   progress: 0,
   async init() { this.info = await api().update.info(); },
   newer(a, b) {
@@ -429,9 +464,20 @@ const Updater = {
     if (m.i + 1 < m.n) return;
     const r = await api().update.finish(Net.serverPub);
     if (!r.ok) return this.fail(r.error);
+    this.state = 'ready';
+    this.later = false;
+    renderUpdate();
+  },
+  async restart() {
+    if (this.state !== 'ready') return;
+    if (S.call) leaveCall(); // tells the others, so they aren't left waiting
     this.state = 'installing';
     renderUpdate();
-    if (!(await api().update.install())) { this.state = 'ready'; renderUpdate(); }
+    if (!(await api().update.install())) {
+      this.state = 'ready';
+      renderUpdate();
+      toast("The update couldn't be installed. Try again, or ask the host for the installer.", true);
+    }
   },
   fail(msg) {
     if (this.state !== 'downloading') return;
@@ -443,20 +489,35 @@ const Updater = {
 function renderUpdate() {
   const el = $('#update-bar');
   const u = Updater.offer, st = Updater.state;
-  el.classList.toggle('hidden', !u || st === 'idle');
+  // Called on every call change too; rebuilding only when needed keeps clicks working
+  const key = [u && u.version, st, Math.floor(Updater.progress * 100), !!S.call, !!Updater.later].join('|');
+  if (key === Updater.shown) return;
+  Updater.shown = key;
+  el.classList.toggle('hidden', !u || st === 'idle' || (st === 'ready' && Updater.later));
   if (!u) return;
   const can = Updater.info && Updater.info.can;
-  let title, sub = '', btn = null;
+  let title, sub = '';
+  const btns = [];
   if (st === 'offered') {
     title = `Choopa Chat ${u.version} is out`;
-    if (can) { sub = `You have ${Updater.info.version}. Updating takes a moment and restarts the app.`; btn = ['Update now', () => Updater.start()]; }
+    if (can) { sub = `You have ${Updater.info.version}. It downloads in the background; you choose when to restart.`; btns.push(['Download', () => Updater.start(), true]); }
     else sub = 'This copy can\'t update itself. Ask the host for the new installer.';
   } else if (st === 'downloading') title = `Downloading the update… ${Math.floor(Updater.progress * 100)}%`;
-  else if (st === 'installing') title = 'Installing… Choopa Chat will restart.';
-  else title = 'Update downloaded.';
+  else if (st === 'ready') {
+    title = `Update ${u.version} is ready`;
+    if (S.call) {
+      sub = 'Restarting now takes you out of the call. Or just quit Choopa Chat later; it installs then.';
+      btns.push(['Leave call & restart', () => Updater.restart(), true]);
+    } else {
+      sub = 'Restarting takes a few seconds. Or just quit Choopa Chat later; it installs then.';
+      btns.push(['Restart now', () => Updater.restart(), true]);
+    }
+    btns.push(['Later', () => { Updater.later = true; renderUpdate(); }, false]);
+  } else title = 'Installing… Choopa Chat will restart.';
   el.innerHTML = `<div class="bt">${esc(title)}</div>${sub ? `<div class="bs">${esc(sub)}</div>` : ''}` +
-    (st === 'downloading' ? `<div class="up-progress"><i style="width:${Math.floor(Updater.progress * 100)}%"></i></div>` : '') + (btn ? '<button class="primary"></button>' : '');
-  if (btn) { el.querySelector('button').textContent = btn[0]; el.querySelector('button').onclick = btn[1]; }
+    (st === 'downloading' ? `<div class="up-progress"><i style="width:${Math.floor(Updater.progress * 100)}%"></i></div>` : '') +
+    (btns.length ? `<div class="up-btns">${btns.map(([, , main]) => `<button class="${main ? 'primary' : 'ghost'}"></button>`).join('')}</div>` : '');
+  el.querySelectorAll('.up-btns button').forEach((b, i) => { b.textContent = btns[i][0]; b.onclick = btns[i][1]; });
 }
 async function publishUpdate() {
   const r = await api().update.publish();
@@ -531,11 +592,76 @@ function callBack(id) {
 function renderCallbox() {
   const box = $('#callbox');
   box.classList.toggle('hidden', !S.call);
+  renderKnocks();
   if (!S.call) return;
   $('#callbox-open').classList.toggle('hidden', S.view === 'call');
   $('#callbox-leave').innerHTML = I.leave;
 }
+// "Alex wants to join" cards for the people in a call, and "Asking to join…" for the one asking
+function renderKnocks() {
+  const c = S.call && S.calls.get(S.call);
+  const asking = (c && c.knocking || []).filter((id) => S.users.has(id));
+  const waiting = S.knock && S.calls.has(S.knock) ? S.knock : null;
+  if (S.knock && !waiting && Net.online()) S.knock = null; // the call is gone
+  const key = asking.join() + '|' + (waiting || '') + '|' + (waiting ? callLabel(waiting) : '');
+  const el = $('#knocks');
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  el.innerHTML = '';
+  el.classList.toggle('hidden', !asking.length && !waiting);
+  for (const id of asking) {
+    const u = S.users.get(id);
+    const card = document.createElement('div');
+    card.className = 'knock-card';
+    card.innerHTML = `<div class="avatar"></div><div class="kc-text"><b></b> wants to join</div>
+      <button class="kc-no ghost small">Decline</button><button class="kc-yes primary small">Let in</button>`;
+    fillAvatar(card.querySelector('.avatar'), u.name, u.avatar);
+    card.querySelector('b').textContent = u.name;
+    card.querySelector('.kc-yes').onclick = () => answerKnock(id, true);
+    card.querySelector('.kc-no').onclick = () => answerKnock(id, false);
+    el.appendChild(card);
+  }
+  if (waiting) {
+    const card = document.createElement('div');
+    card.className = 'knock-card waiting';
+    card.innerHTML = `<span class="live-dot"></span><div class="kc-text">Asking to join <b></b>…</div><button class="kc-no ghost small">Cancel</button>`;
+    card.querySelector('b').textContent = callLabel(waiting);
+    card.querySelector('.kc-no').onclick = cancelKnock;
+    el.appendChild(card);
+  }
+}
+// "Alex's call" / "Alex and Jo's call"
+function callLabel(callId) {
+  const c = S.calls.get(callId);
+  const names = (c ? c.members : []).filter((id) => id !== S.me.id).map(userName);
+  if (!names.length) return 'the call';
+  return (names.length > 2 ? `${names[0]} and ${names.length - 1} others` : names.join(' and ')) + "'s call";
+}
+// The group chat's row, above the friends
+function renderGroupRow() {
+  const li = $('#group-row');
+  const unread = S.unreadDm.get(GROUP) || 0;
+  const on = friends().filter((u) => u.online).length;
+  li.className = 'friend group-row' + (S.view === 'dm' && S.dm === GROUP ? ' sel' : '');
+  li.classList.toggle('hidden', Net.status !== 'online' && !S.users.size);
+  li.innerHTML = `<div class="av-wrap"><div class="avatar"></div></div>
+    <div class="fmeta"><div class="fname">Group chat</div><div class="fstatus"></div></div>
+    ${unread ? `<span class="unread">${unread > 99 ? '99+' : unread}</span>` : ''}`;
+  groupAvatar(li.querySelector('.avatar'));
+  li.querySelector('.fstatus').textContent = groupStatus(on);
+  li.onclick = () => openConversation(GROUP);
+}
+const groupStatus = (on = friends().filter((u) => u.online).length) => `Everyone · ${on + (Net.online() ? 1 : 0)} online`;
+function groupAvatar(el) {
+  el.classList.add('group-av');
+  if (el.dataset.key === 'group') return;
+  el.dataset.key = 'group';
+  el.style.background = '';
+  el.innerHTML = I.people;
+}
+
 function renderFriends() {
+  renderGroupRow();
   const ul = $('#friends');
   const list = friends();
   ul.innerHTML = '';
@@ -579,6 +705,15 @@ function renderMeBar() {
   $('#me-settings').innerHTML = I.gear;
 }
 function renderDmHead() {
+  $('#dm-head .avatar').classList.remove('group-av');
+  if (S.dm === GROUP) {
+    groupAvatar($('#dm-head .avatar'));
+    $('#dm-head .dm-name').textContent = 'Group chat';
+    $('#dm-head .dm-status').textContent = groupStatus();
+    $('#dm-head .dot').className = 'dot hidden';
+    $('#dm-call').innerHTML = '';
+    return;
+  }
   const u = S.users.get(S.dm);
   if (!u) return;
   fillAvatar($('#dm-head .avatar'), u.name, u.avatar);

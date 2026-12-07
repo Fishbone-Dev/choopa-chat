@@ -17,6 +17,10 @@ H.app.whenReady().then(async () => {
   // In tests both windows are one process, so echo cancellation would treat
   // the host playing the guest's noise as echo and cancel it.
   await run(guest, 'S.settings.agc = false; S.settings.echoCancel = false');
+  const setFloor = (v) => run(guest, `{const f=document.querySelector('#set-floor'); f.value=${v}; f.dispatchEvent(new Event('input')); true}`);
+  // The automatic gate would cut this steady noise by itself; open it all the
+  // way so the checks below measure the denoisers alone
+  await setFloor(-95);
   // Measures, at the same moment, the mic before any filtering and what
   // goes out after the denoiser, so the ratio doesn't depend on timing.
   const measure = `new Promise(r=>{const c=Mic.ctx;const raw=c.createMediaStreamSource(Mic.raw);const a1=c.createAnalyser(),a2=c.createAnalyser();
@@ -42,10 +46,12 @@ H.app.whenReady().then(async () => {
   check('Max (GTCRN) nearly removes noise', max.out < max.raw / 20 && max.heard < off.heard / 10, `${f(max.raw)} → ${f(max.out)}, heard ${f(max.heard)}`);
 
   await level('off');
-  await run(guest, `{const f=document.querySelector('#set-floor'); f.value=-3; f.dispatchEvent(new Event('input'));}`);
+  await setFloor(-3);
   await sleep(1000);
   check('Input floor blocks sound below it', (await H.heardRms(hostW, 'Guest')) < 0.0005);
-  await run(guest, `{const f=document.querySelector('#set-floor'); f.value=-100; f.dispatchEvent(new Event('input'));}`);
+  await setFloor(-100);
+  await sleep(1500);
+  check('Auto input floor leaves out steady noise', (await H.heardRms(hostW, 'Guest')) < 0.0005);
   await run(guest, 'setMuted(true)'); await sleep(800);
   check('Mute sends silence', (await H.heardRms(hostW, 'Guest')) < 0.0005);
   H.finish();

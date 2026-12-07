@@ -28,8 +28,10 @@ const Emoji = (() => {
     store.set('emojiRecent', r.slice(0, 24));
   }
 
+  // `target` is a text box to type into, or a function that takes the emoji (reactions)
   function insert(ch) {
     if (!target) return;
+    if (typeof target === 'function') { remember(ch); return target(ch); }
     const t = target;
     const a = t.selectionStart ?? t.value.length, b = t.selectionEnd ?? t.value.length;
     t.value = t.value.slice(0, a) + ch + t.value.slice(b);
@@ -101,13 +103,13 @@ const Emoji = (() => {
     const r = btn.getBoundingClientRect();
     const w = pop.offsetWidth, h = pop.offsetHeight;
     pop.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.right - w)) + 'px';
-    pop.style.top = Math.max(8, r.top - h - 8) + 'px';
+    pop.style.top = (r.top - h - 8 >= 8 ? r.top - h - 8 : Math.min(innerHeight - h - 8, r.bottom + 8)) + 'px';
     pop.querySelector('.emoji-search').focus();
   }
   function close() {
     if (!pop) return;
     pop.classList.add('hidden');
-    if (target) target.focus();
+    if (target && target.focus) target.focus();
     target = anchor = null;
   }
   const isOpen = () => !!pop && !pop.classList.contains('hidden');
