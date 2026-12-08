@@ -29,7 +29,7 @@ function setup({ fakeAudioFile } = {}) {
 let mainExports = null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-let port = 48000 + Math.floor(Math.random() * 1500);
+let port = Number(process.env.CHOOPA_TEST_PORT) || 48000 + Math.floor(Math.random() * 1500);
 const nextPort = () => port++;
 
 // ---- results ----

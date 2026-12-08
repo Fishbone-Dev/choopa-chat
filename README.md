@@ -128,7 +128,7 @@ Each person in the call list has their own volume slider (0–200%; the amber pa
 
 ## Mic settings (⚙)
 - **Noise suppression:** Off · Standard (Chromium's built-in filter) · Strong (RNNoise AI) · Max (GTCRN AI, more CPU)
-- **Input floor:** a noise gate. All the way left is **Auto**: your mic only sends while you talk, and steady background noise and low hum (fans, pumps) are left out. Or drag it: sound quieter than the line isn't sent. The meter turns green when your voice gets through.
+- **Input floor:** a noise gate. Sound quieter than the line isn't sent. The meter turns green when your voice gets through. Drag it all the way left to turn it off.
 - **Automatic gain:** evens out your volume. Turn it off if the input floor keeps flickering.
 
 ## Shortcuts

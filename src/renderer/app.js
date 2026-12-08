@@ -418,7 +418,7 @@ function sound(kind) {
 }
 
 // ---------------------------------------------------------------- microphone
-// Chain: raw mic → high-pass → [AI denoiser] → gate (input floor) → MediaStreamDestination.
+// Chain: raw mic → [AI denoiser] → gate (input floor) → MediaStreamDestination.
 // The destination's stream is what peers receive; its id never changes, so
 // switching mic / suppression level only swaps nodes inside the chain.
 const NS_LEVELS = {
@@ -433,7 +433,7 @@ const AI = {
 };
 
 const Mic = {
-  ctx: null, dest: null, gate: null, hp: null, hpOut: null, src: null, ai: null, raw: null,
+  ctx: null, dest: null, gate: null, src: null, ai: null, raw: null,
   loaded: new Set(), wasm: {},
   db: -100, open: false,
 
@@ -445,11 +445,6 @@ const Mic = {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
       parameterData: { threshold: S.settings.floor },
     });
-    // Rumble and hum (pumps, fans, desk knocks) sit below voices; 4th-order at 110 Hz
-    const hp = () => new BiquadFilterNode(this.ctx, { type: 'highpass', frequency: 110, Q: Math.SQRT1_2 });
-    this.hp = hp();
-    this.hpOut = hp();
-    this.hp.connect(this.hpOut);
     this.dest = this.ctx.createMediaStreamDestination();
     this.dest.channelCount = 1;
     this.gate.connect(this.dest);
@@ -492,9 +487,7 @@ const Mic = {
     this.raw = raw;
     this.src = this.ctx.createMediaStreamSource(raw);
     this.ai = ai;
-    this.src.connect(this.hp);
-    this.hpOut.disconnect();
-    if (ai) this.hpOut.connect(ai).connect(this.gate); else this.hpOut.connect(this.gate);
+    if (ai) this.src.connect(ai).connect(this.gate); else this.src.connect(this.gate);
     await this.ctx.resume();
     return this.dest.stream;
   },
@@ -1249,7 +1242,7 @@ function wireCall() {
   const floor = $('#set-floor');
   const floorLabel = () => {
     const v = +floor.value;
-    $('#floor-val').textContent = v <= -100 ? 'Auto' : v + ' dB';
+    $('#floor-val').textContent = v <= -100 ? 'Off' : v + ' dB';
     $('#floor-mark').style.left = (v + 100) + '%';
     $('#floor-mark').classList.toggle('hidden', v <= -100);
   };

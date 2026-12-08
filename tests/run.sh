@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run Choopa Chat's tests.
-#   tests/run.sh              all tests (~4 min)
+#   tests/run.sh              all tests, side by side (~1-2 min)
 #   tests/run.sh call noise   just those (file names without .test.js)
 #   tests/run.sh linux-audio  not in the default run: it switches your real
 #                             default audio output for about a second
@@ -20,21 +20,38 @@ if [ "$1" = "--inside" ]; then
   exec > >(cat >> "$log") 2>&1
 fi
 
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server setup messaging group missed-call call noise hum join-reliability)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server setup messaging group missed-call call noise join-reliability)
 
+# Each test runs at the same time as the others (own app, own ports); output is
+# shown in order once each one is done.
+run_one() {
+  local n="$1" i="$2" f="tests/$1.test.js"
+  if grep -q "require('./harness')" "$f"; then
+    SECONDS=0
+    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 PULSE_SINK="${PULSE_SINK:-}" CHOOPA_TEST_PORT=$((48000 + i * 100)) \
+      timeout 300 "$ELECTRON" --ozone-platform=x11 "$f" 2>&1 | grep -vE "^\[[0-9]+:[0-9]+/|^\s*$|Fontconfig|libva|radv is not" || true
+    local st=${PIPESTATUS[0]}
+    echo "   (${SECONDS}s)"
+    return $st
+  else
+    node "$f"
+  fi
+}
 run_tests() {
-  local fail=0
+  local fail=0 dir i=0 n
+  dir=$(mktemp -d -t choopa-run.XXXXXX)
   for n in "${names[@]}"; do
-    f="tests/$n.test.js"; [ -f "$f" ] || { echo "no such test: $n"; fail=1; continue; }
-    echo "── $n"
-    if grep -q "require('./harness')" "$f"; then
-      env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 PULSE_SINK="${PULSE_SINK:-}" timeout 300 "$ELECTRON" --ozone-platform=x11 "$f" 2>&1 \
-        | grep -vE "^\[[0-9]+:[0-9]+/|^\s*$|Fontconfig|libva|radv is not" || true
-      [ "${PIPESTATUS[0]}" = 0 ] || fail=1
-    else
-      node "$f" || fail=1
-    fi
+    [ -f "tests/$n.test.js" ] || { echo "no such test: $n"; fail=1; continue; }
+    i=$((i + 1))
+    ( run_one "$n" "$i" > "$dir/$n.out" 2>&1; echo $? > "$dir/$n.status" ) &
   done
+  wait
+  for n in "${names[@]}"; do
+    [ -f "$dir/$n.status" ] || continue
+    echo "── $n"; cat "$dir/$n.out"
+    [ "$(cat "$dir/$n.status")" = 0 ] || fail=1
+  done
+  rm -rf "$dir"
   return $fail
 }
 
