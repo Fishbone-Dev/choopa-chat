@@ -20,7 +20,7 @@ if [ "$1" = "--inside" ]; then
   exec > >(cat >> "$log") 2>&1
 fi
 
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server setup messaging group missed-call call noise join-reliability)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server setup messaging group missed-call call noise join-reliability share-app)
 
 # Each test runs at the same time as the others (own app, own ports); output is
 # shown in order once each one is done.
@@ -40,8 +40,15 @@ run_one() {
 run_tests() {
   local fail=0 dir i=0 n
   dir=$(mktemp -d -t choopa-run.XXXXXX)
+  # Plain Node tests first, one at a time: they're quick, and the share-audio one
+  # mustn't overlap app starts (each app clears leftover share devices)
   for n in "${names[@]}"; do
     [ -f "tests/$n.test.js" ] || { echo "no such test: $n"; fail=1; continue; }
+    grep -q "require('./harness')" "tests/$n.test.js" && continue
+    run_one "$n" 0 > "$dir/$n.out" 2>&1; echo $? > "$dir/$n.status"
+  done
+  for n in "${names[@]}"; do
+    [ -f "tests/$n.test.js" ] && grep -q "require('./harness')" "tests/$n.test.js" || continue
     i=$((i + 1))
     ( run_one "$n" "$i" > "$dir/$n.out" 2>&1; echo $? > "$dir/$n.status" ) &
   done

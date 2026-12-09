@@ -25,7 +25,8 @@ contextBridge.exposeInMainWorld('choopa', {
   },
   linuxAudio: {
     setup: () => ipcRenderer.invoke('linuxAudio:setup'),
-    activate: () => ipcRenderer.invoke('linuxAudio:activate'),
+    activate: (app) => ipcRenderer.invoke('linuxAudio:activate', app),
+    apps: () => ipcRenderer.invoke('linuxAudio:apps'),
     teardown: () => ipcRenderer.invoke('linuxAudio:teardown'),
   },
 });

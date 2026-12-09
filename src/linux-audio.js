@@ -1,17 +1,18 @@
 // Linux (PipeWire / PulseAudio) system-audio capture for screen sharing.
 //
-// Capturing everything you hear would also capture the other people in the call,
-// so they'd hear themselves echoed back. Instead, while sharing, a virtual sink
-// ("Choopa Share") becomes the default output. Other apps (games, videos, music)
-// play into it, and a loopback forwards it to the real speakers so you still hear
-// them. Choopa Chat plays the call itself straight to the real speakers
-// (setSinkId), skipping the virtual sink, and only the virtual sink is captured.
+// While sharing, a virtual sink ("Choopa Share") is what gets captured, and a
+// loopback forwards it to the real speakers so you still hear it. What plays into it:
+// - one app (picked in the share dialog): its sounds are moved there, including
+//   ones it starts later; everything else stays private;
+// - everything: the virtual sink becomes the default output, and Choopa Chat plays
+//   the call straight to the real speakers (setSinkId) so nobody hears themselves.
 // Everything is undone when sharing stops or the app quits.
-const { execFileSync } = require('child_process');
+const fs = require('fs');
+const { execFileSync, spawn } = require('child_process');
 
 const SINK = 'choopa_share';
 const SRC = 'choopa_share_src';
-let state = null; // { origDefault, origDescription, modules: [] }
+let state = null; // { origDefault, origDescription, modules: [], app, moved: Map(stream -> its own sink), watcher }
 
 function pactl(...args) {
   return execFileSync('pactl', args, { encoding: 'utf8', timeout: 5000 }).trim();
@@ -34,6 +35,44 @@ function sinkDescription(name) {
     }
   } catch {}
   return null;
+}
+
+// Is this process Choopa Chat or one of its helpers (the audio service plays the call)?
+function isOurs(pid) {
+  for (let p = Number(pid), i = 0; p > 1 && i < 20; i++) {
+    if (p === process.pid) return true;
+    try { p = Number(fs.readFileSync(`/proc/${p}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]); } catch { return false; }
+  }
+  return false;
+}
+
+// Sounds playing now, from real apps (not filters, loopbacks or this app)
+function streams() {
+  const list = JSON.parse(pactl('-f', 'json', 'list', 'sink-inputs'));
+  return list.map((x) => ({ index: x.index, sink: x.sink, p: x.properties || {} }))
+    .filter((x) => (x.p['application.process.binary'] || x.p['application.name']) && !(x.p['application.process.id'] && isOurs(x.p['application.process.id'])))
+    .map((x) => ({ index: x.index, sink: x.sink, app: x.p['application.process.binary'] || x.p['application.name'], name: x.p['application.name'] || x.p['application.process.binary'] }));
+}
+
+// Apps making sound right now: [{ app, name }]
+function apps() {
+  if (!available()) return [];
+  try {
+    const seen = new Map();
+    for (const s of streams()) if (s.app && !seen.has(s.app)) seen.set(s.app, { app: s.app, name: s.name });
+    return [...seen.values()];
+  } catch { return []; }
+}
+
+// Move the picked app's sounds into the share sink
+function moveApp() {
+  if (!state || !state.app) return;
+  try {
+    for (const s of streams()) {
+      if (s.app !== state.app || state.moved.has(s.index)) continue;
+      try { pactl('move-sink-input', String(s.index), SINK); state.moved.set(s.index, s.sink); } catch {}
+    }
+  } catch {}
 }
 
 // Remove modules left behind by a crash
@@ -75,19 +114,36 @@ function setup() {
   }
 }
 
-// Step 2: after the call audio is pinned to the real speakers, redirect everything else.
-function activate() {
+// Step 2: send one app's sounds (app = its program name) or, with no app, everything
+// (only after the call audio is pinned to the real speakers).
+function activate(app) {
   if (!state) return { ok: false };
-  try { pactl('set-default-sink', SINK); return { ok: true }; }
-  catch (e) { return { ok: false, error: String(e.message || e) }; }
+  try {
+    if (!app) { pactl('set-default-sink', SINK); return { ok: true }; }
+    state.app = app;
+    state.moved = new Map();
+    moveApp();
+    // Sounds the app starts later (next video, new tab) follow it in
+    const w = spawn('pactl', ['subscribe'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let t = null;
+    w.stdout.on('data', (d) => {
+      if (!/'new' on sink-input/.test(String(d))) return;
+      clearTimeout(t); t = setTimeout(moveApp, 100);
+    });
+    w.on('error', () => {});
+    state.watcher = w;
+    return { ok: true };
+  } catch (e) { return { ok: false, error: String(e.message || e) }; }
 }
 
 function teardown() {
   if (!state) return;
-  const { origDefault, modules } = state;
+  const { origDefault, modules, moved, watcher } = state;
   state = null;
+  if (watcher) watcher.kill();
+  for (const [i, sink] of moved || []) { try { pactl('move-sink-input', String(i), String(sink)); } catch {} } // back where each was playing
   try { pactl('set-default-sink', origDefault); } catch {}
   for (const id of modules.reverse()) { try { pactl('unload-module', id); } catch {} }
 }
 
-module.exports = { setup, activate, teardown, cleanupStale };
+module.exports = { setup, activate, teardown, cleanupStale, apps };

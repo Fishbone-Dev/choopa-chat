@@ -561,6 +561,7 @@ async function openPicker() {
   $('#btn-share-go').disabled = true;
   $('#share-quality').value = S.screenQuality;
   modal.classList.remove('hidden');
+  if (S.env.platform === 'linux') pickShareApp(modal);
   const box = $('#sources');
   // Wayland: the system (portal) dialog does the picking after "Go live".
   $('#picker-tabs').classList.toggle('hidden', !!S.env.wayland);
@@ -593,8 +594,42 @@ async function openPicker() {
   }));
 }
 
+// Linux: which sound goes with the share. '' = none, '*' = everything but the call,
+// otherwise one app's program name. Kept up to date while the dialog is open.
+let shareAppTimer = null;
+async function pickShareApp(modal) {
+  $('#share-audio-row').classList.add('hidden');
+  $('#share-app-row').classList.remove('hidden');
+  const sel = $('#share-app');
+  const last = store.get('shareApp', null);
+  let first = true;
+  const fill = async () => {
+    if (modal.classList.contains('hidden')) return clearInterval(shareAppTimer);
+    const apps = await api().linuxAudio.apps();
+    const keep = first ? (last !== null ? last : apps[0] ? apps[0].app : '') : sel.value;
+    const opts = [['', 'No sound'], ['*', 'Everything (not the call)'], ...apps.map((a) => [a.app, a.name])];
+    const lastName = store.get('shareAppName', keep);
+    if (keep && keep !== '*' && !apps.some((a) => a.app === keep)) opts.push([keep, `${lastName} (not playing now)`]);
+    const key = JSON.stringify(opts);
+    if (sel.dataset.key !== key) { sel.dataset.key = key; sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join(''); }
+    sel.value = keep;
+    first = false;
+  };
+  clearInterval(shareAppTimer);
+  await fill();
+  shareAppTimer = setInterval(fill, 1500);
+}
+
 async function startShare(sourceId) {
-  const wantAudio = $('#share-audio').checked;
+  const linux = S.env.platform === 'linux';
+  const shareApp = linux ? $('#share-app').value : null;
+  if (linux) {
+    clearInterval(shareAppTimer);
+    store.set('shareApp', shareApp);
+    const o = $('#share-app').selectedOptions[0];
+    if (o) store.set('shareAppName', o.textContent.replace(/ \(not playing now\)$/, ''));
+  }
+  const wantAudio = linux ? !!shareApp : $('#share-audio').checked;
   S.screenQuality = $('#share-quality').value;
   store.set('quality', S.screenQuality);
   const q = QUALITY[S.screenQuality];
@@ -603,7 +638,7 @@ async function startShare(sourceId) {
 
   try {
     // Linux: set up echo-free system-audio capture via PipeWire before grabbing the screen
-    if (wantAudio && S.env.platform === 'linux') linuxAudioTrack = await startLinuxAudio();
+    if (wantAudio && linux) linuxAudioTrack = await startLinuxAudio(shareApp === '*' ? null : shareApp);
 
     await api().selectShare({ sourceId, audio: wantAudio && win });
     const disp = await navigator.mediaDevices.getDisplayMedia({
@@ -646,19 +681,19 @@ async function startShare(sourceId) {
   }
 }
 
-async function startLinuxAudio() {
+async function startLinuxAudio(app) {
   const res = await api().linuxAudio.setup();
   if (!res.ok) { toast('System audio unavailable: ' + (res.error || 'unknown error'), true); return null; }
   try {
-    // 1. Pin our call audio to the real speakers so it doesn't get captured
-    if (S.settings.outId === 'default') {
+    // 1. Sharing everything: pin our call audio to the real speakers so it doesn't get captured
+    if (!app && S.settings.outId === 'default') {
       const outs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
       const real = outs.find((d) => d.label === res.realOutputLabel);
       if (real) { S.sinkOverride = real.deviceId; await applyAllSinks(); }
       else console.warn('could not match real output device', res.realOutputLabel, outs.map((o) => o.label));
     }
-    // 2. Point every other app at the share sink
-    await api().linuxAudio.activate();
+    // 2. Point the picked app (or every other app) at the share sink
+    await api().linuxAudio.activate(app);
     // 3. Capture the share sink
     let dev = null;
     for (let i = 0; i < 10 && !dev; i++) {

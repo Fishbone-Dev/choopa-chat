@@ -1,6 +1,6 @@
 {
   "name": "choopa-chat",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "Choopa Chat: calls, messages and screen sharing",
   "main": "src/main.js",
   "scripts": {

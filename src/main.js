@@ -364,7 +364,8 @@ ipcMain.on('menu', (e, { items, x, y } = {}) => {
 });
 
 ipcMain.handle('linuxAudio:setup', () => linuxAudio.setup());
-ipcMain.handle('linuxAudio:activate', () => linuxAudio.activate());
+ipcMain.handle('linuxAudio:activate', (_e, app) => linuxAudio.activate(typeof app === 'string' ? app : null));
+ipcMain.handle('linuxAudio:apps', () => linuxAudio.apps());
 ipcMain.handle('linuxAudio:teardown', () => linuxAudio.teardown());
 
 function localAddresses() {

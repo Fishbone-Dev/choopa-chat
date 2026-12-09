@@ -310,6 +310,8 @@ button.link:hover { color: var(--text); background: transparent; }
 .modal-foot { display: flex; align-items: center; gap: 10px; margin-top: 18px; }
 .modal-foot .switch { margin: 0; }
 .modal-foot select { width: auto; }
+.modal-foot .share-app { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.modal-foot .share-app select { max-width: 220px; }
 .set-group-title { font-size: 12px; font-weight: 700; color: var(--accent); margin: 8px 0 12px; letter-spacing: .02em; }
 .set-group-title ~ .set-group-title { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 6px; }
 #members-group .set-group-title { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 14px; }
