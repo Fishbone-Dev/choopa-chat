@@ -143,7 +143,7 @@ H.app.whenReady().then(async () => {
   const fake = require('crypto').randomBytes(700 * 1024);
   fs.writeFileSync(path.join(pkgDir, 'ChoopaChat-99.0.0.AppImage'), fake);
   const srv = H.main().hostServer();
-  srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-99.0.0.AppImage'));
+  await srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-99.0.0.AppImage'));
   check('Everyone is offered the new version', await waitFor(alex, `Updater.state === 'offered' && !document.querySelector('#update-bar').classList.contains('hidden')`) &&
     await waitFor(jo, `Updater.state === 'offered'`));
   await run(alex, 'Updater.start()');
@@ -166,7 +166,7 @@ H.app.whenReady().then(async () => {
   check('"Later" hides it', (await bar(alex)) === 'hidden');
   // A newer version comes out before the waiting one was installed
   fs.writeFileSync(path.join(pkgDir, 'ChoopaChat-99.0.1.AppImage'), fake);
-  srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-99.0.1.AppImage'));
+  await srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-99.0.1.AppImage'));
   check('A newer version replaces the one waiting to install', await waitFor(alex, `Updater.state === 'offered' && Updater.offer.version === '99.0.1' && !document.querySelector('#update-bar').classList.contains('hidden')`));
   check('…and the old download is thrown away', !fs.existsSync(dl));
   fs.rmSync(dl, { force: true });
@@ -179,11 +179,11 @@ H.app.whenReady().then(async () => {
   check('A tampered update is refused', await waitFor(jo, `Updater.state === 'offered' && [...document.querySelectorAll('.toast')].some(t=>t.textContent.includes("didn't match"))`, 15000));
   check('…and thrown away', !fs.existsSync(dl2));
   fs.writeFileSync(path.join(pkgDir, 'ChoopaChat-0.0.1.AppImage'), fake);
-  srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-0.0.1.AppImage'));
+  await srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-0.0.1.AppImage'));
   await sleep(800);
   const fresh = await H.newWindow(); await H.boot(fresh, 'Kim', p); await H.approve(sam, fresh, 'Kim'); await sleep(800);
   check('Older versions aren\'t offered', await run(fresh, `Updater.state === 'idle' && document.querySelector('#update-bar').classList.contains('hidden')`));
-  check('Files that aren\'t installers are refused', (() => { try { srv.publishUpdate(path.join(pkgDir, 'x')); } catch (e) { return true; } return false; })());
+  check('Files that aren\'t installers are refused', await srv.publishUpdate(path.join(pkgDir, 'x')).then(() => false, () => true));
 
   console.log('Log file');
   const logFile = path.join(H.app.getPath('userData'), 'logs', 'choopa.log');

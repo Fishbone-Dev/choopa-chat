@@ -67,7 +67,7 @@ async function openFrame(key, seq, buf) {
 
 // Where to connect: the host connects to its own server on this PC
 function serverUrl() {
-  if (store.get('hosting', false)) return `ws://127.0.0.1:${store.get('hostPort', S.config.port || DEFAULT_PORT)}`;
+  if (isHosting()) return `ws://127.0.0.1:${hostPort()}`;
   const a = (store.get('server', '') || S.config.server || '').trim();
   return a ? parseAddress(a, S.config.port || DEFAULT_PORT) : null;
 }

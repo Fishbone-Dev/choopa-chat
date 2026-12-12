@@ -17,9 +17,9 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 // the router, like any device on the host's network using the public name).
 function iceServers() {
   let addr;
-  if (store.get('hosting', false)) {
+  if (isHosting()) {
     const name = cleanAddress(store.get('publicAddr', '') || store.get('ddDomain', '') || S.config.server || '');
-    addr = name ? `${name.replace(/:\d+$/, '')}:${store.get('hostPort', S.config.port || DEFAULT_PORT)}` : null;
+    addr = name ? `${name.replace(/:\d+$/, '')}:${hostPort()}` : null;
   } else {
     const u = Net.url || serverUrl();
     addr = u ? u.replace(/^wss?:\/\//, '') : null;
@@ -27,6 +27,12 @@ function iceServers() {
   return addr ? [{ urls: `stun:${addr}` }] : [];
 }
 const DEFAULT_PORT = 47800;
+const isHosting = () => store.get('hosting', false);
+const hostPort = () => store.get('hostPort', S.config.port || DEFAULT_PORT);
+// The server address built into this copy of the app (with its port if it isn't the usual one)
+const builtInServer = () => (S.config.port && S.config.port !== DEFAULT_PORT ? `${S.config.server}:${S.config.port}` : S.config.server);
+const fmtTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const stateIcon = (u) => (u.deafened ? I.headOff : u.muted ? I.micOff : '');
 
 const QUALITY = {
   '720p30':  { w: 1280, h: 720,  fps: 30, bitrate: 2_500_000, hint: 'detail' },
@@ -56,8 +62,6 @@ const I = {
   cross: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   phoneAdd: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2M18 2v6M15 5h6"/></svg>',
   join: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>',
-  msg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>',
-  attach: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5 12.5 20a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8.2-8.2"/></svg>',
   people: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.3-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.9c1.7.8 2.7 2.5 3 5.1"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>',
   bellOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 5.5A6 6 0 0 1 18 11v4M6 11v5l-1.5 2H18"/><path d="M10 20.5a2 2 0 0 0 4 0M3 3l18 18"/></svg>',
@@ -108,7 +112,6 @@ const S = {
   navHidden: store.get('navHidden', false),
   hidePreview: store.get('hidePreview', false), // never show my own screen back to me
   unread: 0,
-  leaving: false,
   settings: {
     micId: store.get('micId', 'default'),
     outId: store.get('outId', 'default'),
@@ -328,7 +331,6 @@ class Peer {
       a.gain.gain.setTargetAtTime(v, a.gain.context.currentTime, 0.015);
     }
   }
-  micMuted() { return this.state.muted; }
   screenStream() {
     const s = this.state.screen && this.streams.get(this.state.screen);
     return s && s.getVideoTracks().length ? s : null;
@@ -343,7 +345,6 @@ class Peer {
     clearTimeout(this.watchdog);
     for (const id of [...this.streams.keys()]) this.dropStream(id);
     this.pc.close();
-    if (this.levelStop) this.levelStop();
   }
 }
 
@@ -370,18 +371,28 @@ function audioCtx() {
     actx = new AudioContext({ latencyHint: 'interactive' });
     applyCtxSink();
   }
+  clearTimeout(idleTimer);
+  // Always: a suspend still in progress reads 'running' but would leave it paused
+  actx.resume().catch(() => {});
   return actx;
+}
+// Outside calls, rings and sounds nothing plays: let the audio device rest
+let idleTimer = null;
+function idleAudioSoon() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (actx && !S.call && !S.incoming && !Tones.kind && !S.screenStream) actx.suspend().catch(() => {});
+  }, 5000);
 }
 function currentSinkId() {
   if (S.sinkOverride) return S.sinkOverride;
   return S.settings.outId === 'default' ? '' : S.settings.outId;
 }
 // All call audio goes through one AudioContext, so switching output = one setSinkId
-async function applyAllSinks() { await applyCtxSink(); }
 async function applyCtxSink() { if (actx && actx.setSinkId) await actx.setSinkId(currentSinkId()).catch(() => {}); }
 
 // Voice-activity detection for the speaking ring
-function watchLevel(stream, cb, owner) {
+function watchLevel(stream, cb) {
   try {
     const ctx = audioCtx();
     const src = ctx.createMediaStreamSource(stream);
@@ -396,11 +407,9 @@ function watchLevel(stream, cb, owner) {
       for (const v of buf) sum += v * v;
       const rms = Math.sqrt(sum / buf.length);
       if (rms > 0.02) hold = 4; else if (hold > 0) hold--;
-      cb(hold > 0, rms);
+      cb(hold > 0);
     }, 80);
-    const stop = () => { clearInterval(t); try { src.disconnect(); } catch {} };
-    if (owner) owner.levelStop = stop;
-    return stop;
+    return () => { clearInterval(t); try { src.disconnect(); } catch {} };
   } catch { return () => {}; }
 }
 
@@ -419,6 +428,7 @@ function sound(kind) {
     o.connect(g).connect(ctx.destination);
     o.start(t); o.stop(t + 0.18);
   });
+  idleAudioSoon();
 }
 
 // ---------------------------------------------------------------- microphone
@@ -508,6 +518,7 @@ const Mic = {
   stop() {
     this.stopInput();
     this.db = -100; this.open = false;
+    if (this.ctx) this.ctx.suspend().catch(() => {}); // start() resumes it
   },
 };
 
@@ -694,7 +705,7 @@ async function startLinuxAudio(app) {
     if (!app && S.settings.outId === 'default') {
       const outs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
       const real = outs.find((d) => d.label === res.realOutputLabel);
-      if (real) { S.sinkOverride = real.deviceId; await applyAllSinks(); }
+      if (real) { S.sinkOverride = real.deviceId; await applyCtxSink(); }
       else console.warn('could not match real output device', res.realOutputLabel, outs.map((o) => o.label));
     }
     // 2. Point the picked app (or every other app) at the share sink
@@ -703,7 +714,7 @@ async function startLinuxAudio(app) {
     let dev = null;
     for (let i = 0; i < 10 && !dev; i++) {
       dev = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === 'audioinput' && d.label === res.captureLabel);
-      if (!dev) await new Promise((r) => setTimeout(r, 200));
+      if (!dev) await sleep(200);
     }
     if (!dev) throw new Error('virtual audio device not found');
     const s = await navigator.mediaDevices.getUserMedia({
@@ -739,7 +750,7 @@ async function stopLinuxAudio() {
     shareChain = null;
   }
   await api().linuxAudio.teardown();
-  if (S.sinkOverride) { S.sinkOverride = null; await applyAllSinks(); }
+  if (S.sinkOverride) { S.sinkOverride = null; await applyCtxSink(); }
 }
 
 async function stopShare() {
@@ -877,7 +888,7 @@ function renderPeopleIcons() {
     if (!li) continue;
     li.querySelector('.picons').innerHTML =
       (u.sharing ? '<span class="live">LIVE</span>' : '') +
-      (u.deafened ? I.headOff : u.muted ? I.micOff : '');
+      stateIcon(u);
   }
 }
 
@@ -930,7 +941,7 @@ function renderStage() {
   // mute / deafen badges on cards
   if (!screens.length) for (const u of everyone()) {
     const st = $(`.tile.card[data-id="${u.id}"] .state`);
-    if (st) st.innerHTML = u.deafened ? I.headOff : u.muted ? I.micOff : '';
+    if (st) st.innerHTML = stateIcon(u);
   }
   // avatars on cards (pictures can arrive after the card was built)
   if (!screens.length) for (const u of everyone()) {
@@ -965,7 +976,7 @@ function renderBubbles(show) {
     fillAvatar(b.querySelector('.avatar'), u.rawName, u.avatar);
     b.querySelector('.bname').textContent = u.me ? 'You' : u.rawName;
     b.title = u.rawName;
-    b.querySelector('.bstate').innerHTML = u.deafened ? I.headOff : u.muted ? I.micOff : '';
+    b.querySelector('.bstate').innerHTML = stateIcon(u);
   }
 }
 
@@ -1350,7 +1361,7 @@ function wireCall() {
 
   // settings: devices and voice
   $('#set-mic').onchange = async (e) => { S.settings.micId = e.target.value; store.set('micId', S.settings.micId); if (S.call) await switchMic(); };
-  $('#set-out').onchange = async (e) => { S.settings.outId = e.target.value; store.set('outId', S.settings.outId); await applyAllSinks(); };
+  $('#set-out').onchange = async (e) => { S.settings.outId = e.target.value; store.set('outId', S.settings.outId); await applyCtxSink(); };
   $$('#set-ns .tab').forEach((b) => {
     b.classList.toggle('active', b.dataset.ns === S.settings.ns);
     b.onclick = async () => {

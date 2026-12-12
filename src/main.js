@@ -262,7 +262,7 @@ ipcMain.handle('update:publish', async () => {
     properties: ['openFile'],
   });
   if (r.canceled || !r.filePaths[0]) return { ok: false };
-  try { return { ok: true, u: server.publishUpdate(r.filePaths[0]) }; }
+  try { return { ok: true, u: await server.publishUpdate(r.filePaths[0]) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 

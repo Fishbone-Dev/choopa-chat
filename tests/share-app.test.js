@@ -38,7 +38,7 @@ const defaultBefore = pactl('get-default-sink');
 play('paplay'); play('pw-play');
 check('Both test players are playing', await waitFor(() => streamsOf('pacat').length && streamsOf('pw-play').length));
 const homeSink = sinkName(streamsOf('pacat')[0].sink);
-const apps = la.apps().map((a) => a.app);
+const apps = (await la.apps()).map((a) => a.app);
 check('Apps making sound are listed', apps.includes('pacat') && apps.includes('pw-play'), apps.join(', '));
 
 check('Setup', la.setup().ok);

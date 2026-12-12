@@ -8,7 +8,7 @@
 //   the call straight to the real speakers (setSinkId) so nobody hears themselves.
 // Everything is undone when sharing stops or the app quits.
 const fs = require('fs');
-const { execFileSync, spawn } = require('child_process');
+const { execFileSync, execFile, spawn } = require('child_process');
 
 const SINK = 'choopa_share';
 const SRC = 'choopa_share_src';
@@ -47,21 +47,25 @@ function isOurs(pid) {
 }
 
 // Sounds playing now, from real apps (not filters, loopbacks or this app)
-function streams() {
-  const list = JSON.parse(pactl('-f', 'json', 'list', 'sink-inputs'));
+function streams(json = pactl('-f', 'json', 'list', 'sink-inputs')) {
+  const list = JSON.parse(json);
   return list.map((x) => ({ index: x.index, sink: x.sink, p: x.properties || {} }))
     .filter((x) => (x.p['application.process.binary'] || x.p['application.name']) && !(x.p['application.process.id'] && isOurs(x.p['application.process.id'])))
     .map((x) => ({ index: x.index, sink: x.sink, app: x.p['application.process.binary'] || x.p['application.name'], name: x.p['application.name'] || x.p['application.process.binary'] }));
 }
 
-// Apps making sound right now: [{ app, name }]
+// Apps making sound right now: [{ app, name }]. Asked every 1.5 s while the share
+// dialog is open, so it doesn't block (the host's server runs in this process too).
 function apps() {
-  if (!available()) return [];
-  try {
-    const seen = new Map();
-    for (const s of streams()) if (s.app && !seen.has(s.app)) seen.set(s.app, { app: s.app, name: s.name });
-    return [...seen.values()];
-  } catch { return []; }
+  if (process.platform !== 'linux') return Promise.resolve([]);
+  return new Promise((resolve) => execFile('pactl', ['-f', 'json', 'list', 'sink-inputs'], { encoding: 'utf8', timeout: 5000 }, (err, out) => {
+    try {
+      if (err) return resolve([]);
+      const seen = new Map();
+      for (const s of streams(out)) if (s.app && !seen.has(s.app)) seen.set(s.app, { app: s.app, name: s.name });
+      resolve([...seen.values()]);
+    } catch { resolve([]); }
+  }));
 }
 
 // Move the picked app's sounds into the share sink

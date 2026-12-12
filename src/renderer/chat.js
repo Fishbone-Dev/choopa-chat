@@ -41,7 +41,24 @@ const FileCache = {
   async put(fid, blob) {
     const db = await this.open();
     if (!db || blob.size > 60 * 1024 * 1024) return;
-    db.transaction('files', 'readwrite').objectStore('files').put({ blob, at: Date.now() }, fid);
+    const tx = db.transaction('files', 'readwrite');
+    tx.objectStore('files').put({ blob, at: Date.now() }, fid);
+    tx.oncomplete = () => this.trim(db);
+  },
+  // At most 1 GB on disk: the oldest files go first (they can be downloaded again)
+  trim(db) {
+    const all = [];
+    const store = db.transaction('files', 'readwrite').objectStore('files');
+    store.openCursor().onsuccess = (e) => {
+      const cur = e.target.result;
+      if (cur) { all.push({ key: cur.key, at: cur.value.at || 0, size: cur.value.blob ? cur.value.blob.size : 0 }); return cur.continue(); }
+      let total = all.reduce((n, x) => n + x.size, 0);
+      for (const x of all.sort((a, b) => a.at - b.at)) {
+        if (total <= 1024 * 1024 * 1024) break;
+        store.delete(x.key);
+        total -= x.size;
+      }
+    };
   },
   async del(fid) {
     const db = await this.open();
@@ -54,6 +71,7 @@ const Files = {
   uploads: new Map(),   // fid -> { resolve, reject }
   downloads: new Map(), // fid -> { key, n, parts, got, resolve, reject, progress }
   urls: new Map(),      // fid -> Promise<object URL>
+  shown: new Map(),     // fid -> object URL, oldest first
 
   async upload(file, onProgress) {
     if (file.size > MAX_FILE) throw new Error(`${file.name} is bigger than 100 MB.`);
@@ -76,7 +94,7 @@ const Files = {
       }
       await Promise.race([done, sleep(120000).then(() => { throw new Error('The server didn\'t confirm the upload.'); })]);
     } finally { this.uploads.delete(fid); }
-    this.urls.set(fid, Promise.resolve(URL.createObjectURL(file)));
+    this.keep(fid, URL.createObjectURL(file));
     FileCache.put(fid, file);
     const meta = { fid, key: b64(raw), n, size: file.size, name: String(file.name || 'file').slice(0, 200), mime: file.type || 'application/octet-stream' };
     if (kindOf(meta.mime) === 'image') {
@@ -100,8 +118,25 @@ const Files = {
       return URL.createObjectURL(blob);
     })();
     this.urls.set(meta.fid, p);
-    p.catch(() => this.urls.delete(meta.fid)); // allow a retry later
+    p.then((url) => this.keep(meta.fid, url), () => this.urls.delete(meta.fid)); // a failure allows a retry later
     return p;
+  },
+  // Downloaded files live in memory as long as their URL does. The app runs for days in
+  // the tray, so only the newest 30 stay; older ones that aren't on screen are let go
+  // (opening them again reads the disk cache).
+  keep(fid, url) {
+    this.urls.set(fid, Promise.resolve(url));
+    this.shown.set(fid, url);
+    for (const [f, u] of this.shown) {
+      if (this.shown.size <= 30) break;
+      if (f !== fid && !document.querySelector(`[src="${CSS.escape(u)}"]`)) this.drop(f);
+    }
+  },
+  drop(fid) {
+    const u = this.shown.get(fid);
+    if (u) URL.revokeObjectURL(u);
+    this.shown.delete(fid);
+    this.urls.delete(fid);
   },
 
   async onMsg(m, bin) {
@@ -126,7 +161,7 @@ const Files = {
   // The message it belonged to was deleted
   forget(meta) {
     if (!meta || !meta.fid) return;
-    this.urls.delete(meta.fid);
+    this.drop(meta.fid);
     FileCache.del(meta.fid);
   },
 
@@ -222,7 +257,7 @@ function msgEl(m, prev) {
   if (m.mid) d.dataset.mid = m.mid;
   d.dataset.from = mine ? S.me.id : m.from;
   msgData.set(d, m);
-  const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = fmtTime(m.ts);
   d.innerHTML = `<div class="meta"><b></b>${time}</div>`;
   d.querySelector('b').textContent = name;
   d.querySelector('b').style.color = colorFor(name);
@@ -291,6 +326,8 @@ function removeMsgEl(el) {
   const prev = el.previousElementSibling, next = el.nextElementSibling;
   el.remove();
   if (next && next.classList.contains('cont') && !(prev && prev.matches('.msg:not(.system)') && prev.dataset.from === next.dataset.from)) next.classList.remove('cont');
+  // A day heading with nothing left under it
+  if (prev && prev.classList.contains('day-sep') && (!next || next.classList.contains('day-sep'))) prev.remove();
 }
 function deleteCallMsg(el) {
   const m = msgData.get(el);
@@ -435,9 +472,8 @@ async function openReact(r, mid, key) {
   } catch { return null; }
 }
 async function openReacts(m, key) {
-  const out = [];
-  for (const r of Array.isArray(m.reacts) ? m.reacts : []) { const x = await openReact(r, m.mid, key); if (x) out.push(x); }
-  return out;
+  const all = await Promise.all((Array.isArray(m.reacts) ? m.reacts : []).map((r) => openReact(r, m.mid, key)));
+  return all.filter(Boolean);
 }
 const reactKey = (convId, mid) => (convId === GROUP ? msgKeys.get(mid) : dmKey(convId));
 async function toggleReact(convId, m, e) {
@@ -544,8 +580,7 @@ function loadHistory(id) {
 async function onHistory(msg) {
   if (msg.t === 'gm-history') msg = { ...msg, with: GROUP };
   const c = conv(msg.with);
-  const got = [];
-  for (const m of msg.msgs) got.push(await openDm(m));
+  const got = await Promise.all(msg.msgs.map(openDm));
   const known = new Set(c.msgs.map((m) => m.mid));
   c.msgs = [...got.filter((m) => !known.has(m.mid)), ...c.msgs].sort((a, b) => (a.pending ? 1 : 0) - (b.pending ? 1 : 0) || a.ts - b.ts);
   const first = !c.loaded;
@@ -607,10 +642,17 @@ function onDmDel(msg) {
   const [m] = c.msgs.splice(i, 1);
   Files.forget(m.file);
   if (S.view === 'dm' && S.dm === msg.with) {
-    const box = $('#dm-messages'), top = box.scrollTop;
-    renderDm(false);
-    box.scrollTop = top;
+    const el = $(`#dm-messages [data-mid="${m.mid}"]`);
+    if (el) removeMsgEl(el); // just that one, so a playing video elsewhere keeps playing
   }
+}
+// Someone changed their picture: only the header and the big picture at the top show it
+function refreshDmAvatars() {
+  renderDmHead();
+  const a = $('#dm-messages .dm-top .avatar');
+  if (!a) return;
+  if (S.dm === GROUP) groupAvatar(a);
+  else { const u = S.users.get(S.dm); if (u) fillAvatar(a, u.name, u.avatar); }
 }
 const attachmentLabel = (f) => ({ image: f.mime === 'image/gif' ? 'Sent a GIF' : 'Sent a picture', video: 'Sent a video', file: 'Sent a file' })[kindOf(f.mime)];
 
@@ -688,7 +730,7 @@ function callEntryEl(m) {
   const d = document.createElement('div');
   d.className = 'msg call-entry' + (mine ? '' : ' missed');
   d.dataset.mid = m.mid;
-  const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = fmtTime(m.ts);
   d.innerHTML = `<span class="ce-icon">${I.phoneMissed}</span><span class="ce-text"></span><span class="ce-time">${time}</span>`;
   d.querySelector('.ce-text').textContent = mine ? `You called ${userName(m.to)}. No answer.` : `Missed call from ${userName(m.from)}`;
   if (!mine) {

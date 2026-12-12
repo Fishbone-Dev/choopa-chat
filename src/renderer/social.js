@@ -70,8 +70,8 @@ async function onNet(m, bin) {
       Convs.clear(); // pick up whatever arrived while we were away
       Net.setStatus('online');
       // Keep the address that worked, so it doesn't depend on one built into the app
-      if (!store.get('hosting', false) && !store.get('server', '') && S.config.server) {
-        store.set('server', S.config.port && S.config.port !== DEFAULT_PORT ? `${S.config.server}:${S.config.port}` : S.config.server);
+      if (!isHosting() && !store.get('server', '') && S.config.server) {
+        store.set('server', builtInServer());
       }
       // Picture or name changed while we waited for approval: the server didn't take it then
       const mine = m.users.find((u) => u.id === S.me.id);
@@ -87,7 +87,7 @@ async function onNet(m, bin) {
       const u = S.users.get(m.id);
       if (u) u.avatar = validAvatar(m.d);
       renderNav(); render();
-      if (S.view === 'dm' && S.dm === m.id) renderDm(false);
+      if (S.view === 'dm' && (S.dm === m.id || S.dm === GROUP)) refreshDmAvatars();
       break;
     }
     case 'pending': Net.setStatus('pending', m.code); break;
@@ -225,7 +225,7 @@ async function answerCall(accept) {
 }
 // The host gets it as a file in a DM (encrypted like any other); the host just opens the folder
 async function sendLog() {
-  if (store.get('hosting', false) || S.isOwner) return api().logs.open();
+  if (isHosting() || S.isOwner) return api().logs.open();
   const host = [...S.users.values()].find((u) => u.owner && u.id !== S.me.id);
   if (!host || !Net.online()) return toast("Can't reach the host right now. Try again once you're connected.", true);
   logLine('sending this log to the host');
@@ -265,6 +265,7 @@ async function onJoined(m) {
 
 // Hang up locally (the server already knows, or the connection is gone)
 async function endCall({ keepMic = false } = {}) {
+  idleAudioSoon();
   if (S.call) logLine('left the call');
   S.call = null;
   await stopShare();
@@ -352,7 +353,7 @@ const Tones = {
     play();
     this.timer = setInterval(play, kind === 'ring' ? 3000 : 3200);
   },
-  stop() { clearInterval(this.timer); this.timer = null; this.kind = null; },
+  stop() { clearInterval(this.timer); this.timer = null; this.kind = null; idleAudioSoon(); },
 };
 function updateRingback() {
   const c = S.call && S.calls.get(S.call);
@@ -418,7 +419,7 @@ function renderNav() {
 const BANNERS = {
   connecting: () => ['Connecting…'],
   offline: (d) => [`Can't reach ${serverLabel()}. Trying again in ${d || 1}s.`,
-    store.get('hosting', false) ? '' : "Is the host's PC on, with Choopa Chat open? If the address is wrong, change it in Settings.",
+    isHosting() ? '' : "Is the host's PC on, with Choopa Chat open? If the address is wrong, change it in Settings.",
     ['Settings', () => openSettings()]],
   pending: (code) => ['Waiting for the host to let you in.', `Your code: <b>${esc(code || '')}</b>. The host sees the same code.`],
   blocked: () => ["The host didn't let you in."],
@@ -431,7 +432,7 @@ const BANNERS = {
 };
 function serverLabel() {
   const u = Net.url || serverUrl() || '';
-  return store.get('hosting', false) ? 'your own server' : u.replace(/^ws:\/\//, '').replace(/:47800$/, '');
+  return isHosting() ? 'your own server' : u.replace(/^ws:\/\//, '').replace(new RegExp(`:${DEFAULT_PORT}$`), '');
 }
 function renderBanner() {
   const el = $('#banner');
@@ -579,7 +580,7 @@ function renderMissed() {
   for (const [id, x] of list) {
     const u = S.users.get(id);
     const d = new Date(x.ts);
-    const when = (d.toDateString() === new Date().toDateString() ? '' : dayLabel(x.ts) + ', ') + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const when = (d.toDateString() === new Date().toDateString() ? '' : dayLabel(x.ts) + ', ') + fmtTime(x.ts);
     const el = document.createElement('div');
     el.className = 'missed-card';
     el.innerHTML = `<span class="mc-icon">${I.phoneMissed}</span><div class="avatar"></div>
@@ -807,7 +808,7 @@ async function openSettings() {
   $('#settings').classList.remove('hidden');
 }
 async function renderHostSettings() {
-  const hosting = store.get('hosting', false);
+  const hosting = isHosting();
   $('#set-hosting').checked = hosting;
   $('#host-fields').classList.toggle('hidden', !hosting);
   $('#server-fields').classList.toggle('hidden', hosting);
@@ -818,7 +819,7 @@ async function renderHostSettings() {
   $('#server-hint').textContent = S.config.server
     ? `Leave empty to use ${S.config.server} (built in, port ${S.config.port || DEFAULT_PORT}). If the host uses another port, enter address:port.`
     : "The IP address or DuckDNS name of the host's PC. Add :port if it isn't 47800.";
-  $('#set-port').value = store.get('hostPort', S.config.port || DEFAULT_PORT);
+  $('#set-port').value = hostPort();
   $('#set-public').value = store.get('publicAddr', '');
   $('#set-public').placeholder = S.config.server || 'name.duckdns.org or your public IP';
   $('#set-dd-domain').value = store.get('ddDomain', '');
@@ -829,7 +830,7 @@ async function renderHostSettings() {
   const lines = [];
   if (hosting) {
     lines.push(st.running ? `Server running on port ${st.port}. Forward port ${st.port} (TCP and UDP) on your router to this PC.` : 'Server not running.');
-    if (dd.state === 'ok') lines.push(`DuckDNS updated: points to ${dd.ip || 'this PC'} (${new Date(dd.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`);
+    if (dd.state === 'ok') lines.push(`DuckDNS updated: points to ${dd.ip || 'this PC'} (${fmtTime(dd.at)}).`);
     else if (dd.state === 'error') lines.push('DuckDNS: ' + dd.error);
     else if (dd.state === 'updating') lines.push('DuckDNS: updating…');
     else lines.push('DuckDNS: not set up.');
@@ -871,7 +872,7 @@ function memberRow(name, sub, actions, avatar) {
 }
 
 async function startHosting() {
-  const port = +store.get('hostPort', S.config.port || DEFAULT_PORT);
+  const port = +hostPort();
   try {
     await api().startHost({ port, ownerPub: Me.pub, duckdns: { domain: store.get('ddDomain', '') || S.config.server || '', token: store.get('ddToken', '') } });
     return true;
@@ -882,7 +883,7 @@ async function startHosting() {
   }
 }
 async function applyConnection() {
-  if (store.get('hosting', false)) { if (!(await startHosting())) return; }
+  if (isHosting()) { if (!(await startHosting())) return; }
   else await api().stopHost();
   Net.connect();
   setTimeout(renderHostSettings, 1500);
@@ -896,8 +897,7 @@ function showSetup() {
   $('#setup-name').value = S.me.name;
   // A build with an address built in fills it in; otherwise it has to be typed
   if (S.config.server) {
-    const builtIn = S.config.port && S.config.port !== DEFAULT_PORT ? `${S.config.server}:${S.config.port}` : S.config.server;
-    $('#setup-server').value ||= builtIn;
+    $('#setup-server').value ||= builtInServer();
     $('#setup-public').value ||= S.config.server;
   }
   setSetupMode(setupMode);
@@ -936,7 +936,7 @@ async function start() {
   $('#main').classList.add('active');
   showView('empty');
   render();
-  if (store.get('hosting', false) && !(await startHosting())) return renderNav();
+  if (isHosting() && !(await startHosting())) return renderNav();
   Net.connect();
 }
 

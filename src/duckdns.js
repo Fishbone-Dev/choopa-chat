@@ -40,4 +40,4 @@ function start({ domain, token, log: logTo }) {
 }
 function stop() { if (timer) clearInterval(timer); timer = null; status = { state: 'off' }; }
 
-module.exports = { start, stop, status: () => status, subdomain };
+module.exports = { start, stop, status: () => status };

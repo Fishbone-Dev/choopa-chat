@@ -121,5 +121,5 @@ const Emoji = (() => {
     return [...new Intl.Segmenter().segment(text.replace(/\s/g, ''))].length <= 6;
   }
 
-  return { open, close, isOpen, isJumbo, insert };
+  return { open, close, isOpen, isJumbo };
 })();

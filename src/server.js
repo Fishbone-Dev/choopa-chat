@@ -168,47 +168,53 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
 
     // ---- conversations
     const convKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
-    function unreadFor(id) {
-      const out = {};
+    // Calls fn(otherId, msg) for each message from the other person this one hasn't read yet, newest first
+    function eachUnread(id, fn) {
       const reads = S.reads[id] || {};
       for (const [k, list] of db.convs) {
         const [a, b] = k.split('_');
         if (a !== id && b !== id) continue;
         const other = a === id ? b : a;
         const since = reads[other] || 0;
-        let n = 0;
-        for (let i = list.length - 1; i >= 0 && list[i].ts > since; i--) if (list[i].from === other) n++;
-        if (n) out[other] = n;
+        for (let i = list.length - 1; i >= 0 && list[i].ts > since; i--) if (list[i].from === other) fn(other, list[i]);
       }
+    }
+    function unreadFor(id) {
+      const out = {};
+      eachUnread(id, (other) => { out[other] = (out[other] || 0) + 1; });
       return out;
     }
-
     // Missed calls since this person last read each conversation: { otherId: { n, ts } }
     function missedFor(id) {
       const out = {};
-      const reads = S.reads[id] || {};
-      for (const [k, list] of db.convs) {
-        const [a, b] = k.split('_');
-        if (a !== id && b !== id) continue;
-        const other = a === id ? b : a;
-        const since = reads[other] || 0;
-        for (let i = list.length - 1; i >= 0 && list[i].ts > since; i--) {
-          const x = list[i];
-          if (x.from !== other || x.call !== 'missed') continue;
-          const o = out[other] || (out[other] = { n: 0, ts: x.ts });
-          o.n++;
-        }
-      }
+      eachUnread(id, (other, x) => {
+        if (x.call !== 'missed') return;
+        const o = out[other] || (out[other] = { n: 0, ts: x.ts });
+        o.n++;
+      });
       return out;
     }
-    function storeDm(msg) {
-      const k = convKey(msg.from, msg.to);
-      if (!db.convs.has(k)) db.convs.set(k, []);
-      const list = db.convs.get(k);
+    // Messages get increasing times (so paging by time never skips one) and only the newest are kept
+    function appendMsg(list, msg) {
       const last = list.length ? list[list.length - 1].ts : 0;
       msg.ts = Math.max(Date.now(), last + 1);
       list.push(msg);
       if (list.length > DM_KEEP) list.splice(0, list.length - DM_KEEP);
+      return msg;
+    }
+    const validSealed = (m) => typeof m.ct === 'string' && m.ct.length <= MAX_DM_CT && typeof m.iv === 'string' && m.iv.length <= 32
+      && typeof m.mid === 'string' && /^[0-9a-f]{16,32}$/.test(m.mid);
+    // One page of history, older than `before` if given
+    function page(list, m) {
+      let end = list.length;
+      if (m.before) while (end > 0 && list[end - 1].ts >= m.before) end--;
+      const start = Math.max(0, end - Math.min(Math.max(+m.limit || 50, 1), 200));
+      return { msgs: list.slice(start, end), more: start > 0, before: m.before || null };
+    }
+    function storeDm(msg) {
+      const k = convKey(msg.from, msg.to);
+      if (!db.convs.has(k)) db.convs.set(k, []);
+      appendMsg(db.convs.get(k), msg);
       db.saveConv(k);
       return msg;
     }
@@ -239,9 +245,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       return n;
     }
     function groupMsg(s, m) {
-      if (typeof m.ct !== 'string' || m.ct.length > MAX_DM_CT || typeof m.iv !== 'string' || m.iv.length > 32) return;
-      if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) return;
-      if (!m.keys || typeof m.keys !== 'object' || Array.isArray(m.keys)) return;
+      if (!validSealed(m) || !m.keys || typeof m.keys !== 'object' || Array.isArray(m.keys)) return;
       const keys = {};
       for (const [id, k] of Object.entries(m.keys).slice(0, MAX_GROUP_KEYS)) {
         if (!approvedMember(id) || !k || typeof k.iv !== 'string' || typeof k.k !== 'string' || k.iv.length > 32 || k.k.length > 128) continue;
@@ -250,11 +254,9 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       if (!keys[s.id]) return;
       const ids = Object.keys(keys);
       if (m.fid) grant(m.fid, s.id, ids.filter((id) => id !== s.id));
-      const last = db.group.length ? db.group[db.group.length - 1].ts : 0;
-      const msg = { mid: m.mid, from: s.id, ts: Math.max(Date.now(), last + 1), iv: m.iv, ct: m.ct, keys };
+      const msg = { mid: m.mid, from: s.id, ts: 0, iv: m.iv, ct: m.ct, keys };
       if (m.fid && (fileOf(m.fid) || {}).owner === s.id) msg.fid = m.fid;
-      db.group.push(msg);
-      if (db.group.length > DM_KEEP) db.group.splice(0, db.group.length - DM_KEEP);
+      appendMsg(db.group, msg);
       db.saveGroup();
       for (const id of ids) sendTo(id, { t: 'gm', m: forMember(msg, id) });
     }
@@ -313,6 +315,13 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       let total = Object.values(db.files).reduce((n, f) => n + (f.bytes || 0), 0);
       while (total + bytes > FILES_CAP && done.length) { const [fid, f] = done.shift(); total -= f.bytes || 0; dropFile(fid); }
     }
+    // Stored size of encrypted file chunk i (each carries a 16-byte tag)
+    const encLen = (f, i) => (i < f.n - 1 ? P.CHUNK : f.size - (f.n - 1) * P.CHUNK) + 16;
+    // Don't flood the socket: calls' signaling shares it. False once this person is gone.
+    async function roomToSend(s) {
+      while (s.ws.readyState === 1 && s.ws.bufferedAmount > 2 * 1024 * 1024) await sleep(15);
+      return s.ws.readyState === 1 && sessions.get(s.id) === s;
+    }
     async function streamFile(s, fid) {
       const f = fileOf(fid);
       if (!f || !f.done || (f.owner !== s.id && !f.allowed.includes(s.id))) return send(s, { t: 'get-fail', fid });
@@ -320,32 +329,43 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       try { fd = fs.openSync(db.filePath(fid), 'r'); } catch { return send(s, { t: 'get-fail', fid }); }
       try {
         for (let i = 0; i < f.n; i++) {
-          const len = i < f.n - 1 ? P.CHUNK + 16 : f.size - (f.n - 1) * P.CHUNK + 16;
-          const buf = Buffer.alloc(len);
-          fs.readSync(fd, buf, 0, len, i * (P.CHUNK + 16));
-          // Don't flood the socket: calls' signaling shares it
-          while (s.ws.readyState === 1 && s.ws.bufferedAmount > 2 * 1024 * 1024) await sleep(15);
-          if (s.ws.readyState !== 1 || sessions.get(s.id) !== s) return;
+          const buf = Buffer.alloc(encLen(f, i));
+          fs.readSync(fd, buf, 0, buf.length, i * (P.CHUNK + 16));
+          if (!(await roomToSend(s))) return;
           send(s, { t: 'chunk', fid, i, n: f.n }, buf);
         }
       } catch (e) { send(s, { t: 'get-fail', fid }); }
       finally { fs.closeSync(fd); }
     }
     // ---- app updates
+    // Copied and hashed as a stream: installers are 100+ MB and the server shares the app's main process.
+    // One at a time, so picking a second file quickly can't mix the two.
+    let publishing = Promise.resolve();
     function publishUpdate(file) {
+      const run = publishing.then(() => publishOne(file));
+      publishing = run.catch(() => {});
+      return run;
+    }
+    async function publishOne(file) {
       const name = path.basename(String(file));
       const platform = /\.exe$/i.test(name) ? 'win32' : /\.AppImage$/i.test(name) ? 'linux' : null;
       if (!platform) throw new Error('Pick the Windows installer (ChoopaChat-Setup-….exe) or a Linux .AppImage.');
       if (/portable/i.test(name)) throw new Error("That's the portable exe. Pick ChoopaChat-Setup-….exe instead.");
       const version = (name.match(/\d+\.\d+\.\d+/) || [])[0];
       if (!isVersion(version)) throw new Error('The file name needs the version in it, like ChoopaChat-Setup-2.2.0.exe.');
-      const data = fs.readFileSync(file);
-      if (!data.length || data.length > UPDATE_MAX) throw new Error('That file is empty or too big.');
-      const u = { platform, version, size: data.length, sha256: crypto.createHash('sha256').update(data).digest('hex'), n: Math.ceil(data.length / P.CHUNK) };
-      u.sig = crypto.sign('sha256', Buffer.from(P.updateManifest(u)), { key: signingKey(skey), dsaEncoding: 'ieee-p1363' }).toString('base64');
       const bin = path.join(updDir, platform + '.bin');
-      fs.writeFileSync(bin + '.tmp', data);
-      fs.renameSync(bin + '.tmp', bin);
+      const tmp = `${bin}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      let size = 0;
+      const hash = crypto.createHash('sha256');
+      try {
+        await fs.promises.copyFile(file, tmp);
+        // Size and hash both from the copy, which is what gets sent
+        for await (const chunk of fs.createReadStream(tmp)) { size += chunk.length; hash.update(chunk); }
+        if (!size || size > UPDATE_MAX) throw new Error('That file is empty or too big.');
+      } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+      const u = { platform, version, size, sha256: hash.digest('hex'), n: Math.ceil(size / P.CHUNK) };
+      u.sig = crypto.sign('sha256', Buffer.from(P.updateManifest(u)), { key: signingKey(skey), dsaEncoding: 'ieee-p1363' }).toString('base64');
+      fs.renameSync(tmp, bin);
       fs.writeFileSync(path.join(updDir, platform + '.json'), JSON.stringify(u));
       updates[platform] = u;
       for (const o of online()) send(o, { t: 'update', u });
@@ -362,8 +382,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
           if (updates[platform] !== u) return send(s, { t: 'upd-fail', version }); // replaced meanwhile
           const buf = Buffer.alloc(Math.min(P.CHUNK, u.size - i * P.CHUNK));
           fs.readSync(fd, buf, 0, buf.length, i * P.CHUNK);
-          while (s.ws.readyState === 1 && s.ws.bufferedAmount > 2 * 1024 * 1024) await sleep(15);
-          if (s.ws.readyState !== 1 || sessions.get(s.id) !== s) return;
+          if (!(await roomToSend(s))) return;
           send(s, { t: 'upd-chunk', version, i, n: u.n }, buf);
         }
       } catch { send(s, { t: 'upd-fail', version }); }
@@ -388,8 +407,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         try { fs.writeFileSync(db.filePath(fid), Buffer.alloc(0)); } catch { return fail("The host's disk refused the file."); }
       }
       if (!f || f.owner !== s.id || f.done || i !== f.got || n !== f.n) return fail('out of order');
-      const want = i < f.n - 1 ? P.CHUNK + 16 : f.size - (f.n - 1) * P.CHUNK + 16;
-      if (bin.length !== want) return fail('bad chunk');
+      if (bin.length !== encLen(f, i)) return fail('bad chunk');
       try { fs.appendFileSync(db.filePath(fid), bin); } catch { return fail("The host's disk refused the file."); }
       f.got++; f.bytes += bin.length;
       if (f.got === f.n) { f.done = true; db.saveFiles(); send(s, { t: 'up-done', fid }); }
@@ -597,8 +615,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         case 'dm': {
           const to = m.to;
           if (to === s.id || !approvedMember(to)) return;
-          if (typeof m.ct !== 'string' || m.ct.length > MAX_DM_CT || typeof m.iv !== 'string' || m.iv.length > 32) return;
-          if (typeof m.mid !== 'string' || !/^[0-9a-f]{16,32}$/.test(m.mid)) return;
+          if (!validSealed(m)) return;
           if (m.fid) grant(m.fid, s.id, [to]);
           const msg = { mid: m.mid, from: s.id, to, ts: 0, iv: m.iv, ct: m.ct };
           // remembered so deleting the message also deletes its file
@@ -610,7 +627,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         }
         case 'gm': groupMsg(s, m); break;
         case 'dm-edit': case 'gm-edit': { // people can edit their own messages (re-encrypted by them)
-          if (typeof m.mid !== 'string' || typeof m.ct !== 'string' || m.ct.length > MAX_DM_CT || typeof m.iv !== 'string' || m.iv.length > 32) return;
+          if (!validSealed(m)) return;
           if (m.t === 'gm-edit') {
             const x = db.group.find((g) => g.mid === m.mid && g.from === s.id);
             if (!x) return;
@@ -668,20 +685,11 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         }
         case 'history': {
           if (m.with === 'group') {
-            const list = db.group.filter((x) => forMember(x, s.id));
-            let end = list.length;
-            if (m.before) while (end > 0 && list[end - 1].ts >= m.before) end--;
-            const limit = Math.min(Math.max(+m.limit || 50, 1), 200);
-            const start = Math.max(0, end - limit);
-            return send(s, { t: 'gm-history', msgs: list.slice(start, end).map((x) => forMember(x, s.id)), more: start > 0, before: m.before || null });
+            const p = page(db.group.filter((x) => forMember(x, s.id)), m);
+            return send(s, { t: 'gm-history', ...p, msgs: p.msgs.map((x) => forMember(x, s.id)) });
           }
           if (!isId(m.with)) return;
-          const list = db.convs.get(convKey(s.id, m.with)) || [];
-          let end = list.length;
-          if (m.before) while (end > 0 && list[end - 1].ts >= m.before) end--;
-          const limit = Math.min(Math.max(+m.limit || 50, 1), 200);
-          const start = Math.max(0, end - limit);
-          send(s, { t: 'history', with: m.with, msgs: list.slice(start, end), more: start > 0, before: m.before || null });
+          send(s, { t: 'history', with: m.with, ...page(db.convs.get(convKey(s.id, m.with)) || [], m) });
           break;
         }
         case 'read': {
@@ -807,4 +815,4 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
   });
 }
 
-module.exports = { startServer, MAX_FILE };
+module.exports = { startServer };
