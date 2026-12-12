@@ -118,6 +118,9 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
 - **No outside services:** the host's server also does STUN (finding a direct path through home
   routers), so calls don't touch Google, Cloudflare or anyone else. The only outside service is
   DuckDNS, which keeps the host's name pointing at its IP.
+- **Log file:** each app keeps a small log of what it did (connecting, calls, sharing, updates,
+  errors), never message text. It stays on your PC unless you press Settings → "Send my log to
+  the host", which sends it to the host as an encrypted DM attachment.
 
 ## System audio when sharing
 - **Windows:** captures system audio without Choopa Chat's own sound (needs Windows 10 22H2 or newer). On older Windows the app shows a warning: others could then hear an echo of themselves.

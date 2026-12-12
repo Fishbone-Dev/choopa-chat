@@ -5,6 +5,8 @@ const { net } = require('electron');
 const EVERY_MS = 5 * 60 * 1000;
 let timer = null;
 let status = { state: 'off' };
+let log = () => {};
+let last = '';
 
 const subdomain = (d) => String(d || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/\.duckdns\.org$/, '');
 
@@ -19,10 +21,15 @@ async function update(domain, token) {
   } catch (e) {
     status = { state: 'error', error: "Couldn't reach DuckDNS: " + (e.message || e), at: Date.now() };
   }
+  // Only changes, not every 5 minutes
+  const now = status.state === 'ok' ? `DuckDNS: points at ${status.ip}` : `DuckDNS: ${status.error}`;
+  if (now !== last) { last = now; log(now); }
 }
 
-function start({ domain, token }) {
+function start({ domain, token, log: logTo }) {
   stop();
+  log = logTo || (() => {});
+  last = '';
   const sub = subdomain(domain);
   token = String(token || '').trim();
   if (!sub || !token) { status = { state: 'off' }; return; }

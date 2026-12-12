@@ -29,6 +29,35 @@ const ICON = path.join(__dirname, 'icon.png');
 let win = null;
 let tray = null;
 const TEST = !!process.env.CHOOPA_TEST; // set by tests/harness.js
+
+// ---------- log file ----------
+// <userData>/logs/choopa.log (about 1 MB, then it moves to choopa.old.log). People can send it to
+// the host from Settings. Never put message text, keys or tokens in it.
+const LOG_DIR = path.join(app.getPath('userData'), 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'choopa.log');
+const LOG_OLD = path.join(LOG_DIR, 'choopa.old.log');
+function fmtLog(x) {
+  if (x instanceof Error) return x.stack || x.message;
+  if (typeof x === 'string') return x;
+  try { return JSON.stringify(x); } catch { return String(x); }
+}
+let logWrites = 0;
+function writeLog(level, text) {
+  try {
+    if (logWrites++ % 50 === 0) {
+      fs.mkdirSync(LOG_DIR, { recursive: true });
+      try { if (fs.statSync(LOG_FILE).size > 1024 * 1024) fs.renameSync(LOG_FILE, LOG_OLD); } catch {}
+    }
+    fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${level.padEnd(5)} ${String(text).slice(0, 4000)}\n`);
+  } catch {}
+}
+for (const level of ['log', 'warn', 'error']) {
+  const orig = console[level].bind(console);
+  console[level] = (...a) => { orig(...a); writeLog(level === 'log' ? 'info' : level, a.map(fmtLog).join(' ')); };
+}
+writeLog('info', `--- Choopa Chat ${app.getVersion()} starting (${process.platform} ${os.release()}, Electron ${process.versions.electron})`);
+app.on('render-process-gone', (_e, _wc, d) => writeLog('error', `window process gone: ${d.reason} (${d.exitCode})`));
+app.on('child-process-gone', (_e, d) => writeLog('error', `${d.type} process gone: ${d.reason} (${d.exitCode})`));
 let server = null;
 let quitting = false;
 let sessionEnding = false;
@@ -63,6 +92,10 @@ function createWindow() {
       nodeIntegration: false,
       backgroundThrottling: false,
     },
+  });
+  // Warnings and errors from the page go in the log file too
+  win.webContents.on('console-message', (e) => {
+    if (e.level === 'warning' || e.level === 'error') writeLog(e.level === 'warning' ? 'warn' : 'error', `page: ${e.message} (${String(e.sourceId || '').split('/').pop()}:${e.lineNumber})`);
   });
   win.setMenu(null);
   win.loadURL('app://choopa/index.html');
@@ -194,6 +227,8 @@ function autostartOn() {
 
 ipcMain.handle('platform', () => ({
   platform: process.platform,
+  version: app.getVersion(),
+  os: `${process.platform} ${os.release()}`,
   wayland: process.platform === 'linux' && (process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY),
 }));
 ipcMain.handle('config', () => ({ ...CONFIG, autostart: autostartOn() }));
@@ -203,14 +238,15 @@ ipcMain.handle('host:start', async (_e, { port, ownerPub, duckdns: dd }) => {
   if (server && server.port === port) server.setOwner(ownerPub);
   else {
     if (server) { server.close(); server = null; }
-    server = await startServer({ port, dir: path.join(app.getPath('userData'), 'server'), ownerPub });
+    server = await startServer({ port, dir: path.join(app.getPath('userData'), 'server'), ownerPub, log: (t) => writeLog('info', 'server: ' + t) });
+    writeLog('info', `server: started on port ${server.port}`);
   }
-  duckdns.start(dd || {});
+  duckdns.start({ ...(dd || {}), log: (t) => writeLog('info', t) });
   return { port: server.port };
 });
 ipcMain.handle('host:stop', () => {
   duckdns.stop();
-  if (server) server.close();
+  if (server) { server.close(); writeLog('info', 'server: stopped'); }
   server = null;
 });
 ipcMain.handle('host:status', () => ({ updates: server ? server.updates() : {}, running: !!server, port: server && server.port, duckdns: duckdns.status(), addresses: localAddresses() }));
@@ -247,7 +283,23 @@ function dropUpdate() {
   if (!upd.ready) fs.rmSync(upd.file, { force: true });
   upd = null;
 }
-ipcMain.handle('update:info', () => ({ version: app.getVersion(), platform: process.platform, can: canSelfUpdate() }));
+// A newer version came out before this one was installed
+ipcMain.handle('update:drop', () => {
+  if (!upd) return;
+  const { file } = upd;
+  dropUpdate();
+  fs.rmSync(file, { force: true });
+});
+const PENDING_UPDATE = path.join(app.getPath('userData'), 'pending-update.json');
+// An update installed last time that didn't change the version
+function updateDidntTake() {
+  try {
+    const p = JSON.parse(fs.readFileSync(PENDING_UPDATE, 'utf8'));
+    fs.rmSync(PENDING_UPDATE, { force: true });
+    return p.from === app.getVersion() ? p.to : null;
+  } catch { return null; }
+}
+ipcMain.handle('update:info', () => ({ version: app.getVersion(), platform: process.platform, can: canSelfUpdate(), failed: updateDidntTake() }));
 ipcMain.handle('update:begin', (_e, u) => {
   dropUpdate();
   if (!u || u.platform !== process.platform || !/^\d+\.\d+\.\d+$/.test(u.version) || !/^[0-9a-f]{64}$/.test(u.sha256) || !Number.isSafeInteger(u.size)) throw new Error('bad update');
@@ -283,12 +335,18 @@ ipcMain.handle('update:finish', (_e, serverPub) => {
 // Puts the downloaded update in place; with `restart` the new version starts right away
 function applyUpdate(restart) {
   if (!upd || !upd.ready || !canSelfUpdate() || process.env.CHOOPA_TEST_UPDATES) return false;
-  const { file } = upd;
+  const { file, u: upd0 } = upd;
   upd = null;
   try {
     if (process.platform === 'win32') {
-      // silent install over this one (it waits for this app to close)
-      spawn(file, ['/S', '--updated', ...(restart ? ['--force-run'] : [])], { detached: true, stdio: 'ignore' }).unref();
+      // Silent install over this one, started only once this app has fully closed:
+      // a silent installer that still finds it running gives up without a word.
+      const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      const args = ['/S', '--updated', ...(restart ? ['--force-run'] : [])].map(q).join(',');
+      const ps = `Wait-Process -Id ${process.pid} -Timeout 60 -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Start-Process -FilePath ${q(file)} -ArgumentList ${args}`;
+      spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
+        { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     } else {
       const target = process.env.APPIMAGE;
       fs.copyFileSync(file, target + '.new');
@@ -298,6 +356,8 @@ function applyUpdate(restart) {
       if (restart) app.relaunch({ execPath: target, args: process.argv.slice(1) });
     }
   } catch (e) { console.error('update failed', e); return false; }
+  // Checked on the next start, to tell the person if it didn't take
+  try { fs.writeFileSync(PENDING_UPDATE, JSON.stringify({ from: app.getVersion(), to: upd0.version })); } catch {}
   return true;
 }
 ipcMain.handle('update:install', () => {
@@ -306,6 +366,14 @@ ipcMain.handle('update:install', () => {
   setTimeout(() => app.quit(), 300);
   return true;
 });
+
+ipcMain.on('log:write', (_e, level, text) => writeLog(['info', 'warn', 'error'].includes(level) ? level : 'info', 'app: ' + String(text).slice(0, 2000)));
+// The newest part of the log, to send to the host
+ipcMain.handle('log:read', () => {
+  const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
+  return (read(LOG_OLD) + read(LOG_FILE)).slice(-1024 * 1024);
+});
+ipcMain.handle('log:open', () => { fs.mkdirSync(LOG_DIR, { recursive: true }); return shell.openPath(LOG_DIR); });
 
 ipcMain.handle('win:show', () => showWindow());
 // Something needs the person's attention (a call, a join request, a message)

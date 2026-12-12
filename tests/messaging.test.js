@@ -154,6 +154,9 @@ H.app.whenReady().then(async () => {
   check('It waits for a restart instead of restarting by itself', (await bar(alex)).includes('Restart now') && await run(alex, `Updater.state === 'ready'`), await bar(alex));
   await H.call(alex, 'Sam'); await H.answer(sam);
   await sleep(300);
+  await waitFor(alex, `[...S.peers.values()].some(p => p.conn === 'connected')`);
+  await sleep(1500);
+  await run(alex, `callStats([...S.peers.values()][0]).then(() => true)`);
   check('During a call, restarting says it leaves the call', (await bar(alex)).includes('[Leave call & restart,Later]') && (await bar(alex)).includes('takes you out of the call'), await bar(alex));
   await H.click(alex, '#update-bar .up-btns button.primary');
   check('…and pressing it leaves the call before restarting', await waitFor(alex, '!S.call') && await waitFor(sam, '!S.call'));
@@ -161,20 +164,44 @@ H.app.whenReady().then(async () => {
   check('Outside a call it\'s a plain restart again', await waitFor(alex, `document.querySelector('#update-bar').textContent.includes('Restart now')`), await bar(alex));
   await H.click(alex, '#update-bar .up-btns button.ghost'); await sleep(300);
   check('"Later" hides it', (await bar(alex)) === 'hidden');
+  // A newer version comes out before the waiting one was installed
+  fs.writeFileSync(path.join(pkgDir, 'ChoopaChat-99.0.1.AppImage'), fake);
+  srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-99.0.1.AppImage'));
+  check('A newer version replaces the one waiting to install', await waitFor(alex, `Updater.state === 'offered' && Updater.offer.version === '99.0.1' && !document.querySelector('#update-bar').classList.contains('hidden')`));
+  check('…and the old download is thrown away', !fs.existsSync(dl));
   fs.rmSync(dl, { force: true });
+  const dl2 = path.join(os.tmpdir(), 'ChoopaChat-update-99.0.1.AppImage');
   // Someone swaps the file and its hash, but can't sign it
   const updBin = path.join(H.app.getPath('userData'), 'server', 'updates', 'linux.bin');
   const evil = Buffer.from(fake); evil[1000] ^= 0xff; fs.writeFileSync(updBin, evil);
   srv.updates().linux.sha256 = require('crypto').createHash('sha256').update(evil).digest('hex');
   await run(jo, `Updater.onOffer(${JSON.stringify(srv.updates().linux)}); Updater.start()`);
   check('A tampered update is refused', await waitFor(jo, `Updater.state === 'offered' && [...document.querySelectorAll('.toast')].some(t=>t.textContent.includes("didn't match"))`, 15000));
-  check('…and thrown away', !fs.existsSync(dl));
+  check('…and thrown away', !fs.existsSync(dl2));
   fs.writeFileSync(path.join(pkgDir, 'ChoopaChat-0.0.1.AppImage'), fake);
   srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-0.0.1.AppImage'));
   await sleep(800);
   const fresh = await H.newWindow(); await H.boot(fresh, 'Kim', p); await H.approve(sam, fresh, 'Kim'); await sleep(800);
   check('Older versions aren\'t offered', await run(fresh, `Updater.state === 'idle' && document.querySelector('#update-bar').classList.contains('hidden')`));
   check('Files that aren\'t installers are refused', (() => { try { srv.publishUpdate(path.join(pkgDir, 'x')); } catch (e) { return true; } return false; })());
+
+  console.log('Log file');
+  const logFile = path.join(H.app.getPath('userData'), 'logs', 'choopa.log');
+  const logText = fs.readFileSync(logFile, 'utf8');
+  check('The app keeps a log file', logText.includes('starting'));
+  check('The host\'s log says who connected, with their version', /server: Alex \([0-9a-f]{16}\) connected: Choopa Chat \d+\.\d+\.\d+ on linux/.test(logText) && /server: join request: Jo/.test(logText));
+  check('Calls log how people connected and the audio setup', /peer [0-9a-f]{16}: connected via /.test(logText) && /audio \(joined a call\): mic "/.test(logText));
+  check('…and call quality', /peer [0-9a-f]{16}: .*ping \d+ ms.*audio in: loss [\d.]+%, jitter \d+ ms, filled in [\d.]+%/.test(logText));
+  const aliceId = await H.idOf(sam, 'Alex');
+  await run(alex, "document.querySelector('#send-log').click(); true");
+  await sleep(1000);
+  await run(sam, `openConversation(${JSON.stringify(aliceId)}); true`);
+  const sent = `conv(${JSON.stringify(aliceId)}).msgs.find(m=>m.file&&/^choopa-log-Alex-.*\\.txt$/.test(m.file.name))`;
+  check('"Send my log to the host" arrives as a file in the host\'s DM', await waitFor(sam, `!!${sent}`, 10000));
+  check('…with the log in it', await run(sam, `(async()=>{const m=${sent};const t=await (await fetch(await Files.get(m.file))).text();return t.includes('connection: online')||t.includes('starting')})()`));
+  await run(sam, 'openSettings()');
+  check('The host\'s button opens the folder instead', await run(sam, `document.querySelector('#send-log').textContent`) === 'Open the log folder');
+  await run(sam, "document.querySelector('#settings').classList.add('hidden'); true");
 
   console.log('Removing a friend');
   await run(sam, `Net.send({ t: 'remove', id: ${JSON.stringify(joId)} })`);

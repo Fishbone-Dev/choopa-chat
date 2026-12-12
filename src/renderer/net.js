@@ -85,6 +85,7 @@ const Net = {
   newKey: null,
 
   setStatus(status, detail = null) {
+    if (status !== this.status) logLine(`connection: ${status}${detail ? ' (' + (typeof detail === 'string' ? detail : JSON.stringify(detail)) + ')' : ''}`);
     this.status = status;
     this.detail = detail;
     onNetStatus();
@@ -145,6 +146,7 @@ const Net = {
         this.secure = true;
         clearTimeout(timeout);
         const login = { t: 'login', name: S.me.name };
+        if (S.env) { login.v = S.env.version; login.os = S.env.os; } // shows up in the host's log
         if (S.avatar !== undefined) login.avatar = S.avatar;
         this.send(login);
       } else throw new Error('unexpected ' + m.t);

@@ -183,8 +183,12 @@ class Peer {
       finally { this.makingOffer = false; }
     };
     pc.onicecandidate = ({ candidate }) => { if (candidate) sendTo(this.id, { k: 'ice', c: candidate }); };
-    pc.oniceconnectionstatechange = () => { if (pc.iceConnectionState === 'failed') pc.restartIce(); };
+    pc.oniceconnectionstatechange = () => { if (pc.iceConnectionState === 'failed') { logLine(`peer ${this.id}: connection failed, restarting it`); pc.restartIce(); } };
     pc.onconnectionstatechange = () => {
+      if (this.conn !== pc.connectionState) {
+        logLine(`peer ${this.id} (${this.name}): ${pc.connectionState}`);
+        if (pc.connectionState === 'connected') { this.connectedAt = this.connectedAt || Date.now(); callStats(this, true); }
+      }
       this.conn = pc.connectionState;
       if (this.conn === 'failed') toast(`Couldn't connect directly to ${this.name}. Their network may block peer-to-peer connections.`, true);
       render();
@@ -668,6 +672,7 @@ async function startShare(sourceId) {
     }
     if (linuxAudioTrack) tracks.push(linuxAudioTrack);
 
+    logLine(`sharing a screen: ${S.screenQuality}, sound ${linuxAudioTrack ? (shareApp === '*' ? 'everything' : 'one app') : winAudio ? 'windows' : 'none'}`);
     S.screenStream = new MediaStream(tracks);
     video.onended = () => stopShare();
     for (const p of S.peers.values()) if (p.tracksAdded) p.addScreen(S.screenStream);
@@ -741,6 +746,7 @@ async function stopShare() {
   if (!S.screenStream) return;
   const s = S.screenStream;
   S.screenStream = null;
+  logLine('stopped sharing');
   for (const p of S.peers.values()) p.removeScreen();
   for (const t of s.getTracks()) t.stop();
   if (S.focusId === 'me') setFocus(null);
@@ -1186,7 +1192,68 @@ function renderAvatarPickers() {
 }
 
 // ---------------------------------------------------------------- toasts
+// A line in the log file (Settings → "Send my log to the host")
+function logLine(...a) {
+  try { api().log('info', a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')); } catch {}
+}
+// Call quality, in the log every 30 s per person (and the path once on connecting):
+// round trip, loss, jitter, how much of their audio was filled in, video frames dropped, bitrates.
+// Counters are compared with the previous reading, so each line covers the time since then.
+async function callStats(p, pathOnly) {
+  let r;
+  try { r = await p.pc.getStats(); } catch { return; }
+  const all = [...r.values()];
+  const pair = all.find((x) => x.type === 'candidate-pair' && x.nominated && x.state === 'succeeded');
+  const cand = (id) => all.find((x) => x.id === id) || {};
+  const kind = (c) => ({ host: 'home network', srflx: 'internet', prflx: 'internet', relay: 'relay' }[c.candidateType] || '?');
+  const path = pair ? `${kind(cand(pair.localCandidateId))}/${kind(cand(pair.remoteCandidateId))} ${cand(pair.localCandidateId).protocol || ''}` : 'no path';
+  if (pathOnly) return logLine(`peer ${p.id}: connected via ${path}`);
+  const prev = p.lastStats || {};
+  const now = { t: Date.now() };
+  const ms = Math.max(1000, now.t - (prev.t || p.connectedAt || now.t - 30000));
+  const kbps = (bytes) => Math.round(bytes * 8 / ms);
+  const parts = [];
+  if (pair && pair.currentRoundTripTime != null) parts.push(`ping ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
+  for (const x of all) {
+    if (x.type === 'inbound-rtp' && x.kind === 'audio') {
+      const k = 'a' + x.ssrc;
+      now[k] = { lost: x.packetsLost || 0, got: x.packetsReceived || 0, con: x.concealedSamples || 0, tot: x.totalSamplesReceived || 0, bytes: x.bytesReceived || 0 };
+      const o = prev[k] || { lost: 0, got: 0, con: 0, tot: 0, bytes: 0 }, n = now[k];
+      const pk = (n.lost - o.lost) + (n.got - o.got);
+      parts.push(`audio in: loss ${pk ? (100 * (n.lost - o.lost) / pk).toFixed(1) : 0}%, jitter ${Math.round((x.jitter || 0) * 1000)} ms, filled in ${n.tot > o.tot ? (100 * (n.con - o.con) / (n.tot - o.tot)).toFixed(1) : 0}%, ${kbps(n.bytes - o.bytes)} kbps`);
+    } else if (x.type === 'inbound-rtp' && x.kind === 'video') {
+      const k = 'v' + x.ssrc;
+      now[k] = { drop: x.framesDropped || 0, dec: x.framesDecoded || 0, bytes: x.bytesReceived || 0, lost: x.packetsLost || 0, got: x.packetsReceived || 0 };
+      const o = prev[k] || { drop: 0, dec: 0, bytes: 0, lost: 0, got: 0 }, n = now[k];
+      const pk = (n.lost - o.lost) + (n.got - o.got);
+      parts.push(`video in: ${x.frameWidth || 0}x${x.frameHeight || 0} ${Math.round(x.framesPerSecond || 0)} fps, dropped ${n.drop - o.drop}/${n.dec - o.dec}, loss ${pk ? (100 * (n.lost - o.lost) / pk).toFixed(1) : 0}%, ${kbps(n.bytes - o.bytes)} kbps`);
+    } else if (x.type === 'outbound-rtp') {
+      const k = 'o' + x.ssrc;
+      now[k] = { bytes: x.bytesSent || 0 };
+      const o = prev[k] || { bytes: 0 };
+      parts.push(`${x.kind} out: ${kbps(now[k].bytes - o.bytes)} kbps${x.qualityLimitationReason && x.qualityLimitationReason !== 'none' ? ` (limited by ${x.qualityLimitationReason})` : ''}`);
+    }
+  }
+  p.lastStats = now;
+  logLine(`peer ${p.id}: ${path}; ${parts.join('; ')}`);
+}
+setInterval(() => { if (S.call) for (const p of S.peers.values()) if (p.conn === 'connected') callStats(p); }, 30000);
+
+// What the mic and speakers are set to, when joining a call and when devices change
+async function logAudioSetup(why) {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const label = (kind, id) => (devs.find((d) => d.kind === kind && d.deviceId === id) || devs.find((d) => d.kind === kind && d.deviceId === 'default') || {}).label || id;
+    const t = S.micStream && Mic.raw && Mic.raw.getAudioTracks()[0];
+    const set = S.settings;
+    logLine(`audio (${why}): mic "${t ? t.label : label('audioinput', set.micId)}", out "${label('audiooutput', set.outId)}", noise suppression ${set.ns}, floor ${set.floor <= -100 ? 'off' : set.floor + ' dB'}, auto gain ${set.agc ? 'on' : 'off'}; ${devs.filter((d) => d.kind === 'audioinput').length} mics, ${devs.filter((d) => d.kind === 'audiooutput').length} outputs`);
+  } catch {}
+}
+let devTimer = null; // plugging something in fires several events at once
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => { clearTimeout(devTimer); devTimer = setTimeout(() => logAudioSetup('devices changed'), 1500); });
+
 function toast(text, err) {
+  if (err) try { api().log('warn', 'shown: ' + text); } catch {}
   const t = document.createElement('div');
   t.className = 'toast' + (err ? ' err' : '');
   t.textContent = text;

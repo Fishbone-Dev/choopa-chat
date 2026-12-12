@@ -100,7 +100,7 @@ function serverKey(dir) {
 }
 
 // ---------------------------------------------------------------- server
-function startServer({ port = 47800, dir, ownerPub }) {
+function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
   const db = makeStore(dir);
   const S = db.state;
   const skey = serverKey(dir);
@@ -479,12 +479,15 @@ function startServer({ port = 47800, dir, ownerPub }) {
       for (const [k, x] of [...knocks]) if (x.from === s.id) endKnock(k, 'cancelled');
       for (const [fid, f] of Object.entries(db.files)) if (f.owner === s.id && !f.done) dropFile(fid);
       const m = S.members[s.id];
+      const why = { 1000: 'closed the app', 1001: 'closed the app', 1005: 'closed the connection', 1006: 'connection dropped', 4009: 'connected again elsewhere' }[s.closeCode] || (s.closeCode ? `code ${s.closeCode}` : 'disconnected by the server');
+      log(`${s.name} (${s.id}) went offline: ${why}`);
       if (m && was === 'ok') { m.seen = Date.now(); db.saveState(); }
       if (was === 'pending') pushAdmin();
       pushRoster();
     }
     function goOnline(s) {
       s.state = 'ok';
+      log(`${s.name} (${s.id}) connected: Choopa Chat ${s.ver} on ${s.os}`);
       const m = S.members[s.id];
       m.name = s.name;
       if (s.avatarSet) m.avatar = s.avatar;
@@ -505,8 +508,10 @@ function startServer({ port = 47800, dir, ownerPub }) {
       s.avatarSet = 'avatar' in m;
       s.avatar = validAvatar(m.avatar);
       s.code = P.codeOf(s.pub, sPub);
+      s.ver = typeof m.v === 'string' ? m.v.slice(0, 20) : 'unknown version';
+      s.os = typeof m.os === 'string' ? m.os.slice(0, 40) : 'unknown system';
       const mem = S.members[s.id];
-      if (mem && mem.status === 'blocked') { send(s, { t: 'blocked' }); return s.ws.close(4005, 'blocked'); }
+      if (mem && mem.status === 'blocked') { log(`blocked person tried to connect: ${s.name} (${s.id})`); send(s, { t: 'blocked' }); return s.ws.close(4005, 'blocked'); }
       const old = sessions.get(s.id);
       if (old) { old.ws.close(4009, 'replaced'); dropSession(old); }
       if (mem && mem.status === 'approved') { sessions.set(s.id, s); return goOnline(s); }
@@ -516,6 +521,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
       }
       sessions.set(s.id, s);
       s.state = 'pending';
+      log(`join request: ${s.name} (${s.id}), Choopa Chat ${s.ver} on ${s.os}`);
       send(s, { t: 'pending', code: s.code });
       pushAdmin();
     }
@@ -693,6 +699,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
           if (s.id !== ownerId || !isId(m.id)) return;
           const p = sessions.get(m.id);
           if (!p || p.state !== 'pending') return;
+          log(`${m.allow ? 'allowed' : 'denied'}: ${p.name} (${p.id})`);
           if (m.allow) {
             S.members[p.id] = { id: p.id, pub: p.pubB64, name: p.name, avatar: p.avatar, status: 'approved', added: Date.now() };
             goOnline(p);
@@ -708,6 +715,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
         }
         case 'remove': { // also used to unblock: a removed person can ask again
           if (s.id !== ownerId || !isId(m.id) || m.id === ownerId || !Object.hasOwn(S.members, m.id)) return;
+          log(`removed: ${S.members[m.id].name} (${m.id})`);
           delete S.members[m.id];
           db.saveState();
           const p = sessions.get(m.id);
@@ -766,7 +774,7 @@ function startServer({ port = 47800, dir, ownerPub }) {
           ws.close(4002, 'protocol');
         }
       });
-      ws.on('close', () => { clearTimeout(authTimer); dropSession(s); });
+      ws.on('close', (code) => { clearTimeout(authTimer); s.closeCode = code; dropSession(s); });
       ws.on('error', () => {});
     });
 

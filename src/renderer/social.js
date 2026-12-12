@@ -129,7 +129,7 @@ async function onNet(m, bin) {
     case 'up-done': case 'up-fail': case 'chunk': case 'get-fail': return Files.onMsg(m, bin);
     case 'update': return Updater.onOffer(m.u);
     case 'upd-chunk': return Updater.onChunk(m, bin);
-    case 'upd-fail': return Updater.fail("The host stopped offering that update.");
+    case 'upd-fail': return Updater.offer && m.version === Updater.offer.version && Updater.fail("The host stopped offering that update.");
   }
 }
 
@@ -223,6 +223,19 @@ async function answerCall(accept) {
   if (accept) await prepareMic();
   Net.send({ t: 'answer', call: inc.call, accept });
 }
+// The host gets it as a file in a DM (encrypted like any other); the host just opens the folder
+async function sendLog() {
+  if (store.get('hosting', false) || S.isOwner) return api().logs.open();
+  const host = [...S.users.values()].find((u) => u.owner && u.id !== S.me.id);
+  if (!host || !Net.online()) return toast("Can't reach the host right now. Try again once you're connected.", true);
+  logLine('sending this log to the host');
+  const text = await api().logs.read();
+  const name = `choopa-log-${(S.me.name || 'me').replace(/[^\w-]+/g, '_')}-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-')}.txt`;
+  $('#settings').classList.add('hidden');
+  openConversation(host.id);
+  await sendDmFiles([new File([text], name, { type: 'text/plain' })]);
+}
+
 function leaveCall() {
   if (!S.call) return;
   Net.send({ t: 'leave' });
@@ -235,6 +248,8 @@ async function onJoined(m) {
   if (S.call && S.call !== m.call) await endCall({ keepMic: true }); // switched calls
   await prepareMic();
   S.call = m.call;
+  logLine('joined a call');
+  logAudioSetup('joined a call');
   if (S.incoming && S.incoming.call === m.call) { S.incoming = null; renderRing(); }
   S.unread = 0;
   $('#messages').innerHTML = '';
@@ -250,6 +265,7 @@ async function onJoined(m) {
 
 // Hang up locally (the server already knows, or the connection is gone)
 async function endCall({ keepMic = false } = {}) {
+  if (S.call) logLine('left the call');
   S.call = null;
   await stopShare();
   for (const id of [...S.peers.keys()]) removePeer(id);
@@ -436,7 +452,11 @@ const Updater = {
   offer: null,     // what the server offers
   state: 'idle',   // idle | offered | downloading | ready | installing
   progress: 0,
-  async init() { this.info = await api().update.info(); },
+  async init() {
+    this.info = await api().update.info();
+    if (this.info.failed) logLine(`update to ${this.info.failed} didn't install; still ${this.info.version}`);
+    if (this.info.failed) toast(`The update to ${this.info.failed} didn't install. Download it again from the update bar, or ask the host for the installer.`, true);
+  },
   newer(a, b) {
     const x = a.split('.').map(Number), y = b.split('.').map(Number);
     for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
@@ -444,7 +464,13 @@ const Updater = {
   },
   onOffer(u) {
     if (!this.info || !u || u.platform !== this.info.platform || typeof u.version !== 'string' || !this.newer(u.version, this.info.version)) return;
-    if (['downloading', 'installing', 'ready'].includes(this.state)) return;
+    if (this.state === 'installing') return;
+    if (this.state === 'downloading' || this.state === 'ready') {
+      // A newer one replaces what's downloading or waiting, so a restart goes straight to it
+      if (!this.newer(u.version, this.offer.version)) return;
+      api().update.drop();
+    }
+    logLine(`update offered: ${u.version} (have ${this.info.version})`);
     this.offer = u;
     this.state = 'offered';
     renderUpdate();
@@ -466,6 +492,7 @@ const Updater = {
     if (m.i + 1 < m.n) return;
     const r = await api().update.finish(Net.serverPub);
     if (!r.ok) return this.fail(r.error);
+    logLine(`update ${this.offer.version} downloaded and verified`);
     this.state = 'ready';
     this.later = false;
     renderUpdate();
@@ -473,6 +500,7 @@ const Updater = {
   async restart() {
     if (this.state !== 'ready') return;
     if (S.call) leaveCall(); // tells the others, so they aren't left waiting
+    logLine(`restarting into update ${this.offer.version}`);
     this.state = 'installing';
     renderUpdate();
     if (!(await api().update.install())) {
@@ -783,6 +811,8 @@ async function renderHostSettings() {
   $('#set-hosting').checked = hosting;
   $('#host-fields').classList.toggle('hidden', !hosting);
   $('#server-fields').classList.toggle('hidden', hosting);
+  $('#send-log').textContent = hosting ? 'Open the log folder' : 'Send my log to the host';
+  $('#log-hint').textContent = hosting ? 'What this app has been doing, in case something goes wrong. Logs friends send you arrive as files in their DM.' : 'If something goes wrong, this tells the host what happened. It has no messages in it.';
   $('#set-server').placeholder = S.config.server || 'name.duckdns.org';
   $('#set-server').value = store.get('server', '');
   $('#server-hint').textContent = S.config.server
@@ -954,6 +984,7 @@ function wireSocial() {
     applyConnection();
   };
   $('#update-publish').onclick = publishUpdate;
+  $('#send-log').onclick = sendLog;
   $('#host-apply').onclick = () => {
     const port = +$('#set-port').value;
     if (!(port >= 1024 && port <= 65535)) return toast('Pick a port between 1024 and 65535.', true);

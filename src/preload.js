@@ -15,6 +15,11 @@ contextBridge.exposeInMainWorld('choopa', {
   shareAudioMode: () => ipcRenderer.invoke('share:audio-mode'),
   contextMenu: (items, x, y) => ipcRenderer.send('menu', { items, x, y }),
   onMenuPick: (cb) => ipcRenderer.on('menu-pick', (_e, id) => cb(id)),
+  log: (level, text) => ipcRenderer.send('log:write', level, text),
+  logs: {
+    read: () => ipcRenderer.invoke('log:read'),
+    open: () => ipcRenderer.invoke('log:open'),
+  },
   update: {
     publish: () => ipcRenderer.invoke('update:publish'),
     info: () => ipcRenderer.invoke('update:info'),
@@ -22,6 +27,7 @@ contextBridge.exposeInMainWorld('choopa', {
     chunk: (i, data) => ipcRenderer.invoke('update:chunk', i, data),
     finish: (serverPub) => ipcRenderer.invoke('update:finish', serverPub),
     install: () => ipcRenderer.invoke('update:install'),
+    drop: () => ipcRenderer.invoke('update:drop'),
   },
   linuxAudio: {
     setup: () => ipcRenderer.invoke('linuxAudio:setup'),

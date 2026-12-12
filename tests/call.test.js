@@ -58,15 +58,19 @@ H.app.whenReady().then(async () => {
 
   console.log('Screen share');
   await H.share(alex);
-  const v = await H.videoIn(sam, 'Alex');
+  // Wait for frames rather than counting them in a fixed time: a still screen sends few, and a busy machine fewer
+  const framesFrom = async (w, name) => { let x; for (let i = 0; i < 20; i++) { x = await H.videoIn(w, name); if (x.frames > 10) break; await sleep(250); } return x; };
+  const v = await framesFrom(sam, 'Alex');
   check('Sam receives Alex\'s screen', v.frames > 10 && v.width >= 1280, `${v.frames} frames, ${v.width}px wide`);
   check('Screen tile shown', (await run(sam, `document.querySelectorAll('#stage video').length`)) === 1);
   check('Everyone shows as a bubble above the screen', await run(sam, `!document.querySelector('#bubbles').classList.contains('hidden') && document.querySelectorAll('#bubbles .bubble').length === 3`));
   check('Own preview pauses while the window isn\'t focused', await run(alex, `document.querySelector('.tile[data-id="me"]').classList.contains('paused') === !document.hasFocus()`));
   await run(alex, 'setHidePreview(true)');
   check('…and can be hidden for good', await run(alex, `(()=>{const t=document.querySelector('.tile[data-id="me"]');return t.classList.contains('paused') && !t.querySelector('video').srcObject})()`));
+  const before = (await H.videoIn(sam, 'Alex')).frames;
+  await sleep(1500);
   const v2 = await H.videoIn(sam, 'Alex');
-  check('Hiding the preview doesn\'t stop the share', v2.frames > 10, `${v2.frames} frames`);
+  check('Hiding the preview doesn\'t stop the share', v2.frames > before, `${before} → ${v2.frames} frames`);
   await run(alex, 'setHidePreview(false)');
   await run(sam, 'S.navHidden = true; renderSides()'); await sleep(900);
   // (the real mouse pointer may be over this window's left edge, which slides it back out, so check the mode)
