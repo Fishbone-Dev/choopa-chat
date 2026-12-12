@@ -704,7 +704,19 @@ async function startLinuxAudio(app) {
     const s = await navigator.mediaDevices.getUserMedia({
       audio: { deviceId: { exact: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 },
     });
-    const t = s.getAudioTracks()[0];
+    // Captured 12 dB low (linux-audio.js): bring it back up and limit the peaks
+    const ctx = audioCtx();
+    const src = ctx.createMediaStreamSource(s);
+    const gain = ctx.createGain();
+    gain.gain.value = 3;
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -6; lim.knee.value = 0; lim.ratio.value = 20;
+    lim.attack.value = 0.002; lim.release.value = 0.15;
+    const dest = ctx.createMediaStreamDestination();
+    dest.channelCount = 2;
+    src.connect(gain).connect(lim).connect(dest);
+    shareChain = { s, src };
+    const t = dest.stream.getAudioTracks()[0];
     t.contentHint = 'music';
     return t;
   } catch (e) {
@@ -713,8 +725,14 @@ async function startLinuxAudio(app) {
     return null;
   }
 }
+let shareChain = null;
 async function stopLinuxAudio() {
   if (S.env.platform !== 'linux') return;
+  if (shareChain) {
+    try { shareChain.src.disconnect(); } catch {}
+    for (const t of shareChain.s.getTracks()) t.stop();
+    shareChain = null;
+  }
   await api().linuxAudio.teardown();
   if (S.sinkOverride) { S.sinkOverride = null; await applyAllSinks(); }
 }

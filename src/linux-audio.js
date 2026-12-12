@@ -107,6 +107,9 @@ function setup() {
     // Chromium hides monitor sources, so expose it as a regular input
     modules.push(pactl('load-module', 'module-remap-source', `master=${SINK}.monitor`, `source_name=${SRC}`,
       'source_properties=device.description=Choopa-Share-Audio'));
+    // Films often peak above full scale and Chromium clips the capture hard. Capture
+    // 12 dB lower; the app brings it back up through a limiter.
+    try { pactl('set-source-volume', SRC, '0.25'); } catch {}
     return { ok: true, realOutputLabel: origDescription, captureLabel: 'Choopa-Share-Audio' };
   } catch (e) {
     teardown();
