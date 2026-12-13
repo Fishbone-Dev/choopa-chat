@@ -67,6 +67,8 @@ function rawKey(b64) {
 }
 
 // What the server signs when it offers an app update (checked by the app before installing)
-const updateManifest = (u) => `choopa-update-v1|${u.platform}|${u.version}|${u.size}|${u.sha256}`;
+const updateManifest = (u) => u.platform === 'code'
+  ? `choopa-code-v1|${u.electron}|${u.version}|${u.size}|${u.sha256}`
+  : `choopa-update-v1|${u.platform}|${u.version}|${u.size}|${u.sha256}`;
 
 module.exports = { PROTO, CHUNK, updateManifest, sha256, idOf, codeOf, transcript, sessionKeys, proof, seal, open, rawKey };

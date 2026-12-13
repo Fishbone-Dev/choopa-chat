@@ -276,7 +276,10 @@
       <pre id="host-status" class="host-status"></pre>
       <div class="update-host">
         <div class="mm"><div class="mn">App updates</div><small id="update-status" class="hint2"></small></div>
-        <button id="update-publish" title="Pick a newly built ChoopaChat-Setup-….exe (or .AppImage); everyone gets an Update button">Send out a new version…</button>
+        <div class="up-pick">
+          <button id="update-code" title="Sends the version this app runs: about 1 MB, for everyone on the same Electron. After updating Electron, send the installer too.">Send out this version</button>
+          <button id="update-publish" class="ghost" title="Pick a newly built ChoopaChat-Setup-….exe (or .AppImage): the full installer, needed when Electron changes">Installer…</button>
+        </div>
       </div>
     </div>
 

@@ -20,7 +20,7 @@ if [ "$1" = "--inside" ]; then
   exec > >(cat >> "$log") 2>&1
 fi
 
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server setup messaging group missed-call call noise join-reliability share-app)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(server boot setup messaging group missed-call call noise join-reliability share-app)
 
 # Each test runs at the same time as the others (own app, own ports); output is
 # shown in order once each one is done.

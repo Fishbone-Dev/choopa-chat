@@ -184,6 +184,31 @@ H.app.whenReady().then(async () => {
   const fresh = await H.newWindow(); await H.boot(fresh, 'Kim', p); await H.approve(sam, fresh, 'Kim'); await sleep(800);
   check('Older versions aren\'t offered', await run(fresh, `Updater.state === 'idle' && document.querySelector('#update-bar').classList.contains('hidden')`));
   check('Files that aren\'t installers are refused', await srv.publishUpdate(path.join(pkgDir, 'x')).then(() => false, () => true));
+  // Code updates: just the app's own code, for apps on the same Electron
+  const major = process.versions.electron.split('.')[0];
+  const packBytes = require('crypto').randomBytes(300 * 1024);
+  const pack = path.join(pkgDir, 'code.pack');
+  fs.writeFileSync(pack, packBytes);
+  await srv.publishCode(pack, '99.5.0', String(Number(major) + 1));
+  await sleep(800);
+  check('A code update for another Electron isn\'t offered', await run(alex, `Updater.offer.version !== '99.5.0'`));
+  await srv.publishCode(pack, '99.5.0', major);
+  check('A code update for this Electron is offered, with its size', await waitFor(alex, `Updater.state === 'offered' && Updater.offer.platform === 'code' && Updater.offer.version === '99.5.0'`) &&
+    (await bar(alex)).includes('300 KB'), await bar(alex));
+  await run(alex, 'Updater.start()');
+  check('…downloads and passes the signature check', await waitFor(alex, `Updater.state === 'ready'`, 15000));
+  const dlCode = path.join(os.tmpdir(), 'ChoopaChat-update-99.5.0.pack');
+  check('…and arrives intact', fs.existsSync(dlCode) && fs.readFileSync(dlCode).equals(packBytes));
+  H.main().installCode(dlCode, '99.5.0', major);
+  const codeDir = path.join(H.app.getPath('userData'), 'code');
+  check('Installing it puts it where the app starts it from', require('original-fs').readFileSync(path.join(codeDir, '99.5.0.asar')).equals(packBytes) &&
+    JSON.parse(fs.readFileSync(path.join(codeDir, 'current.json'), 'utf8')).version === '99.5.0' && !fs.existsSync(dlCode));
+  require('original-fs').rmSync(codeDir, { recursive: true, force: true });
+  fs.writeFileSync(path.join(pkgDir, 'ChoopaChat-99.6.0.AppImage'), fake);
+  await srv.publishUpdate(path.join(pkgDir, 'ChoopaChat-99.6.0.AppImage'));
+  await waitFor(fresh, `Updater.offer && Updater.offer.version === '99.6.0'`);
+  await srv.publishCode(pack, '99.6.0', major);
+  check('Of the same version, the small code update is the one offered', await waitFor(fresh, `Updater.offer.version === '99.6.0' && Updater.offer.platform === 'code'`));
 
   console.log('Log file');
   const logFile = path.join(H.app.getPath('userData'), 'logs', 'choopa.log');

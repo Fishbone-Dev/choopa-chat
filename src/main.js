@@ -12,6 +12,9 @@ const linuxAudio = require('./linux-audio');
 const duckdns = require('./duckdns');
 // Built-in server address. config.local.json (not in git) overrides it, so a
 // group can build its own copy with its own address.
+// boot.js picks the code to run (built in, or a code update the host sent out)
+const BOOT = global.choopaBoot || { version: app.getVersion(), builtIn: app.getVersion(), electron: process.versions.electron.split('.')[0], source: null, codeDir: path.join(app.getPath('userData'), 'code'), bad: null, note: '', started() {} };
+const VERSION = BOOT.version;
 const CONFIG = { ...require('./config.json'), ...(() => { try { return require('./config.local.json'); } catch { return {}; } })() };
 
 // Wayland screen capture via PipeWire portal
@@ -55,7 +58,8 @@ for (const level of ['log', 'warn', 'error']) {
   const orig = console[level].bind(console);
   console[level] = (...a) => { orig(...a); writeLog(level === 'log' ? 'info' : level, a.map(fmtLog).join(' ')); };
 }
-writeLog('info', `--- Choopa Chat ${app.getVersion()} starting (${process.platform} ${os.release()}, Electron ${process.versions.electron})`);
+writeLog('info', `--- Choopa Chat ${VERSION} starting (${process.platform} ${os.release()}, Electron ${process.versions.electron}${VERSION !== BOOT.builtIn ? `, code update over ${BOOT.builtIn}` : ''})`);
+if (BOOT.note) writeLog('warn', BOOT.note);
 app.on('render-process-gone', (_e, _wc, d) => writeLog('error', `window process gone: ${d.reason} (${d.exitCode})`));
 app.on('child-process-gone', (_e, d) => writeLog('error', `${d.type} process gone: ${d.reason} (${d.exitCode})`));
 let server = null;
@@ -72,7 +76,7 @@ const WIN_LOOPBACK_WITHOUT_SELF = process.platform === 'win32' && Number(os.rele
 const startHidden = process.argv.includes('--hidden');
 
 // One copy at a time: opening it again just shows the running one
-if (!app.requestSingleInstanceLock()) app.exit(0);
+if (!app.requestSingleInstanceLock()) { BOOT.started(); app.exit(0); }
 app.on('second-instance', () => showWindow());
 
 function createWindow() {
@@ -99,6 +103,7 @@ function createWindow() {
   });
   win.setMenu(null);
   win.loadURL('app://choopa/index.html');
+  win.webContents.once('did-finish-load', () => BOOT.started());
 
   // Closing the window keeps the app running in the tray, so friends can still call
   // Windows is shutting down: no time to run an installer (see before-quit)
@@ -227,7 +232,7 @@ function autostartOn() {
 
 ipcMain.handle('platform', () => ({
   platform: process.platform,
-  version: app.getVersion(),
+  version: VERSION,
   os: `${process.platform} ${os.release()}`,
   wayland: process.platform === 'linux' && (process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY),
 }));
@@ -249,7 +254,7 @@ ipcMain.handle('host:stop', () => {
   if (server) { server.close(); writeLog('info', 'server: stopped'); }
   server = null;
 });
-ipcMain.handle('host:status', () => ({ updates: server ? server.updates() : {}, running: !!server, port: server && server.port, duckdns: duckdns.status(), addresses: localAddresses() }));
+ipcMain.handle('host:status', () => ({ updates: server ? server.updates() : {}, ownCode: BOOT.source ? VERSION : null, running: !!server, port: server && server.port, duckdns: duckdns.status(), addresses: localAddresses() }));
 
 // ---------- app updates ----------
 // Host: pick a freshly built installer and offer it to everyone.
@@ -266,6 +271,18 @@ ipcMain.handle('update:publish', async () => {
   catch (e) { return { ok: false, error: e.message }; }
 });
 
+// Host: send out the code this app is running now (a small update; see canCodeUpdate)
+ipcMain.handle('update:publish-code', async () => {
+  if (!server) return { ok: false, error: 'The server isn\'t running.' };
+  if (!BOOT.source) return { ok: false, error: 'Only the installed app can send out its own version.' };
+  const tmp = path.join(app.getPath('temp'), `ChoopaChat-${VERSION}-${process.pid}.pack`);
+  try {
+    require('original-fs').copyFileSync(BOOT.source, tmp);
+    return { ok: true, u: await server.publishCode(tmp, VERSION, BOOT.electron) };
+  } catch (e) { return { ok: false, error: e.message }; }
+  finally { fs.rmSync(tmp, { force: true }); }
+});
+
 // Everyone: download (chunks come from the page, which holds the connection),
 // check the hash and the server's signature. The person restarts into it when it
 // suits them; if they never do, it's put in place when the app quits.
@@ -275,6 +292,12 @@ function canSelfUpdate() {
   if (process.platform === 'win32') return app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE;
   if (process.platform === 'linux') return !!process.env.APPIMAGE;
   return false;
+}
+// A code update replaces only the app's own code (about 1 MB, not the 120 MB installer).
+// boot.js loads it on the next start; it needs the same Electron, so the host still sends
+// a full installer when Electron changes. Works in the portable exe too.
+function canCodeUpdate() {
+  return process.env.CHOOPA_TEST_UPDATES ? true : !!global.choopaBoot && app.isPackaged;
 }
 let upd = null; // { u, file, fd, hash, next, ready }
 function dropUpdate() {
@@ -296,14 +319,16 @@ function updateDidntTake() {
   try {
     const p = JSON.parse(fs.readFileSync(PENDING_UPDATE, 'utf8'));
     fs.rmSync(PENDING_UPDATE, { force: true });
-    return p.from === app.getVersion() ? p.to : null;
+    return p.from === VERSION ? p.to : null;
   } catch { return null; }
 }
-ipcMain.handle('update:info', () => ({ version: app.getVersion(), platform: process.platform, can: canSelfUpdate(), failed: updateDidntTake() }));
+ipcMain.handle('update:info', () => ({ version: VERSION, platform: process.platform, electron: BOOT.electron, can: canSelfUpdate(), canCode: canCodeUpdate(), bad: BOOT.bad, failed: updateDidntTake() }));
 ipcMain.handle('update:begin', (_e, u) => {
   dropUpdate();
-  if (!u || u.platform !== process.platform || !/^\d+\.\d+\.\d+$/.test(u.version) || !/^[0-9a-f]{64}$/.test(u.sha256) || !Number.isSafeInteger(u.size)) throw new Error('bad update');
-  const file = path.join(app.getPath('temp'), `ChoopaChat-update-${u.version}${u.platform === 'win32' ? '.exe' : '.AppImage'}`);
+  const code = u && u.platform === 'code';
+  if (!u || (code ? !canCodeUpdate() || String(u.electron) !== BOOT.electron : u.platform !== process.platform) ||
+    !/^\d+\.\d+\.\d+$/.test(u.version) || !/^[0-9a-f]{64}$/.test(u.sha256) || !Number.isSafeInteger(u.size)) throw new Error('bad update');
+  const file = path.join(app.getPath('temp'), `ChoopaChat-update-${u.version}${code ? '.pack' : u.platform === 'win32' ? '.exe' : '.AppImage'}`);
   upd = { u, file, fd: fs.openSync(file, 'w'), hash: crypto.createHash('sha256'), next: 0, got: 0, ready: false };
 });
 ipcMain.handle('update:chunk', (_e, i, data) => {
@@ -333,12 +358,33 @@ ipcMain.handle('update:finish', (_e, serverPub) => {
   return { ok: true, file: upd.file };
 });
 // Puts the downloaded update in place; with `restart` the new version starts right away
+// Puts a code update where boot.js finds it on the next start
+function installCode(file, version, electron) {
+  const ofs = require('original-fs');
+  const dir = BOOT.codeDir;
+  ofs.mkdirSync(dir, { recursive: true });
+  const asar = path.join(dir, `${version}.asar`);
+  ofs.copyFileSync(file, asar + '.tmp');
+  ofs.renameSync(asar + '.tmp', asar);
+  ofs.writeFileSync(path.join(dir, 'current.json.tmp'), JSON.stringify({ version, electron }));
+  ofs.renameSync(path.join(dir, 'current.json.tmp'), path.join(dir, 'current.json'));
+  ofs.rmSync(path.join(dir, 'bad.json'), { force: true });
+  ofs.rmSync(file, { force: true });
+}
 function applyUpdate(restart) {
-  if (!upd || !upd.ready || !canSelfUpdate() || process.env.CHOOPA_TEST_UPDATES) return false;
+  if (!upd || !upd.ready || process.env.CHOOPA_TEST_UPDATES) return false;
+  const code = upd.u.platform === 'code';
+  if (!(code ? canCodeUpdate() : canSelfUpdate())) return false;
   const { file, u: upd0 } = upd;
   upd = null;
   try {
-    if (process.platform === 'win32') {
+    if (code) {
+      installCode(file, upd0.version, upd0.electron);
+      if (restart) {
+        const exe = process.env.APPIMAGE || process.env.PORTABLE_EXECUTABLE_FILE;
+        app.relaunch(exe ? { execPath: exe, args: process.argv.slice(1) } : undefined);
+      }
+    } else if (process.platform === 'win32') {
       // Silent install over this one, started only once this app has fully closed:
       // a silent installer that still finds it running gives up without a word.
       const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
@@ -357,7 +403,7 @@ function applyUpdate(restart) {
     }
   } catch (e) { console.error('update failed', e); return false; }
   // Checked on the next start, to tell the person if it didn't take
-  try { fs.writeFileSync(PENDING_UPDATE, JSON.stringify({ from: app.getVersion(), to: upd0.version })); } catch {}
+  try { fs.writeFileSync(PENDING_UPDATE, JSON.stringify({ from: VERSION, to: upd0.version })); } catch {}
   return true;
 }
 ipcMain.handle('update:install', () => {
@@ -446,4 +492,4 @@ function localAddresses() {
   return out;
 }
 
-module.exports = { setupSession, hostServer: () => server }; // hostServer: for the tests
+module.exports = { setupSession, hostServer: () => server, installCode }; // the last two: for the tests

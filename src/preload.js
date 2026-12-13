@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('choopa', {
   },
   update: {
     publish: () => ipcRenderer.invoke('update:publish'),
+    publishCode: () => ipcRenderer.invoke('update:publish-code'),
     info: () => ipcRenderer.invoke('update:info'),
     begin: (u) => ipcRenderer.invoke('update:begin', u),
     chunk: (i, data) => ipcRenderer.invoke('update:chunk', i, data),

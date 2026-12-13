@@ -69,8 +69,9 @@ function makeStore(dir) {
 }
 
 // ---------------------------------------------------------------- app updates
-// The host picks a new installer; the server keeps one per platform, signs its
-// hash with the server key (the one every app has pinned) and offers it to everyone.
+// The host picks a new installer, or sends the code its own app runs (a small update for
+// every platform, 'code'). The server keeps one of each, signs its hash with the server
+// key (the one every app has pinned) and offers it to everyone.
 const UPDATE_MAX = 400 * 1024 * 1024;
 const isVersion = (v) => typeof v === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v);
 function signingKey(ecdh) {
@@ -79,7 +80,7 @@ function signingKey(ecdh) {
 }
 function loadUpdates(dir) {
   const out = {};
-  for (const platform of ['win32', 'linux']) {
+  for (const platform of ['win32', 'linux', 'code']) {
     try {
       const u = JSON.parse(fs.readFileSync(path.join(dir, platform + '.json'), 'utf8'));
       if (fs.statSync(path.join(dir, platform + '.bin')).size === u.size) out[platform] = u;
@@ -341,18 +342,32 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     // Copied and hashed as a stream: installers are 100+ MB and the server shares the app's main process.
     // One at a time, so picking a second file quickly can't mix the two.
     let publishing = Promise.resolve();
-    function publishUpdate(file) {
-      const run = publishing.then(() => publishOne(file));
+    function queue(fn) {
+      const run = publishing.then(fn);
       publishing = run.catch(() => {});
       return run;
     }
-    async function publishOne(file) {
-      const name = path.basename(String(file));
-      const platform = /\.exe$/i.test(name) ? 'win32' : /\.AppImage$/i.test(name) ? 'linux' : null;
-      if (!platform) throw new Error('Pick the Windows installer (ChoopaChat-Setup-….exe) or a Linux .AppImage.');
-      if (/portable/i.test(name)) throw new Error("That's the portable exe. Pick ChoopaChat-Setup-….exe instead.");
-      const version = (name.match(/\d+\.\d+\.\d+/) || [])[0];
-      if (!isVersion(version)) throw new Error('The file name needs the version in it, like ChoopaChat-Setup-2.2.0.exe.');
+    // An installer: the platform and version come from its name
+    function publishUpdate(file) {
+      return queue(() => {
+        const name = path.basename(String(file));
+        const platform = /\.exe$/i.test(name) ? 'win32' : /\.AppImage$/i.test(name) ? 'linux' : null;
+        if (!platform) throw new Error('Pick the Windows installer (ChoopaChat-Setup-….exe) or a Linux .AppImage.');
+        if (/portable/i.test(name)) throw new Error("That's the portable exe. Pick ChoopaChat-Setup-….exe instead.");
+        const version = (name.match(/\d+\.\d+\.\d+/) || [])[0];
+        if (!isVersion(version)) throw new Error('The file name needs the version in it, like ChoopaChat-Setup-2.2.0.exe.');
+        return publishOne(file, { platform, version });
+      });
+    }
+    // The app's own code (its app.asar), for apps on the same Electron major version
+    function publishCode(file, version, electron) {
+      return queue(() => {
+        if (!isVersion(version) || !/^\d{1,4}$/.test(String(electron))) throw new Error('Bad version.');
+        return publishOne(file, { platform: 'code', version, electron: String(electron) });
+      });
+    }
+    async function publishOne(file, info) {
+      const { platform } = info;
       const bin = path.join(updDir, platform + '.bin');
       const tmp = `${bin}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       let size = 0;
@@ -363,7 +378,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         for await (const chunk of fs.createReadStream(tmp)) { size += chunk.length; hash.update(chunk); }
         if (!size || size > UPDATE_MAX) throw new Error('That file is empty or too big.');
       } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
-      const u = { platform, version, size, sha256: hash.digest('hex'), n: Math.ceil(size / P.CHUNK) };
+      const u = { ...info, size, sha256: hash.digest('hex'), n: Math.ceil(size / P.CHUNK) };
       u.sig = crypto.sign('sha256', Buffer.from(P.updateManifest(u)), { key: signingKey(skey), dsaEncoding: 'ieee-p1363' }).toString('base64');
       fs.renameSync(tmp, bin);
       fs.writeFileSync(path.join(updDir, platform + '.json'), JSON.stringify(u));
@@ -800,6 +815,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       port,
       setOwner,
       publishUpdate,
+      publishCode,
       updates: () => ({ ...updates }),
       close: () => {
         clearInterval(heartbeat);

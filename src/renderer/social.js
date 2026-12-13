@@ -445,11 +445,12 @@ function renderBanner() {
   if (action) { el.querySelector('button').textContent = action[0]; el.querySelector('button').onclick = action[1]; }
 }
 // ---------------------------------------------------------------- app updates
-// The host's server offers new versions; one click downloads it over the normal
-// connection and checks it against the server's signature. The app then waits for
+// The host's server offers new versions: full installers per platform, and code updates
+// ('code', only the app's own code) for apps on the same Electron. The best one is offered;
+// one click downloads it over the normal connection and checks it against the server's signature. The app then waits for
 // the person to restart (in a call, that leaves the call); quitting also installs it.
 const Updater = {
-  info: null,      // { version, platform, can }
+  info: null,      // { version, platform, electron, can, canCode, bad }
   offer: null,     // what the server offers
   state: 'idle',   // idle | offered | downloading | ready | installing
   progress: 0,
@@ -463,15 +464,27 @@ const Updater = {
     for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
     return false;
   },
+  installable(u) { return u.platform === 'code' ? this.info.canCode : this.info.can; },
+  usable(u) {
+    if (!this.info || !u || typeof u.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(u.version) || !this.newer(u.version, this.info.version)) return false;
+    if (u.platform === 'code') return String(u.electron) === this.info.electron && u.version !== this.info.bad;
+    return u.platform === this.info.platform;
+  },
+  // One that installs here beats one that can't; then the newer; then the smaller (code)
+  better(a, b) {
+    if (this.installable(a) !== this.installable(b)) return this.installable(a);
+    if (a.version !== b.version) return this.newer(a.version, b.version);
+    return a.platform === 'code' && b.platform !== 'code';
+  },
   onOffer(u) {
-    if (!this.info || !u || u.platform !== this.info.platform || typeof u.version !== 'string' || !this.newer(u.version, this.info.version)) return;
-    if (this.state === 'installing') return;
+    if (!this.usable(u) || this.state === 'installing') return;
+    if (this.offer && this.state !== 'idle' && !this.better(u, this.offer)) return;
     if (this.state === 'downloading' || this.state === 'ready') {
       // A newer one replaces what's downloading or waiting, so a restart goes straight to it
       if (!this.newer(u.version, this.offer.version)) return;
       api().update.drop();
     }
-    logLine(`update offered: ${u.version} (have ${this.info.version})`);
+    logLine(`update offered: ${u.version}${u.platform === 'code' ? ' (code update)' : ''} (have ${this.info.version})`);
     this.offer = u;
     this.state = 'offered';
     renderUpdate();
@@ -526,12 +539,12 @@ function renderUpdate() {
   Updater.shown = key;
   el.classList.toggle('hidden', !u || st === 'idle' || (st === 'ready' && Updater.later));
   if (!u) return;
-  const can = Updater.info && Updater.info.can;
+  const can = Updater.installable(u);
   let title, sub = '';
   const btns = [];
   if (st === 'offered') {
     title = `Choopa Chat ${u.version} is out`;
-    if (can) { sub = `You have ${Updater.info.version}. It downloads in the background; you choose when to restart.`; btns.push(['Download', () => Updater.start(), true]); }
+    if (can) { sub = `You have ${Updater.info.version}. It downloads in the background (${fmtSize(u.size)}); you choose when to restart.`; btns.push(['Download', () => Updater.start(), true]); }
     else sub = 'This copy can\'t update itself. Ask the host for the new installer.';
   } else if (st === 'downloading') title = `Downloading the update… ${Math.floor(Updater.progress * 100)}%`;
   else if (st === 'ready') {
@@ -550,8 +563,8 @@ function renderUpdate() {
     (btns.length ? `<div class="up-btns">${btns.map(([, , main]) => `<button class="${main ? 'primary' : 'ghost'}"></button>`).join('')}</div>` : '');
   el.querySelectorAll('.up-btns button').forEach((b, i) => { b.textContent = btns[i][0]; b.onclick = btns[i][1]; });
 }
-async function publishUpdate() {
-  const r = await api().update.publish();
+async function publishUpdate(code) {
+  const r = await (code ? api().update.publishCode() : api().update.publish());
   if (r.ok) toast(`Version ${r.u.version} is now offered to everyone.`);
   else if (r.error) toast(r.error, true);
   renderHostSettings();
@@ -836,9 +849,13 @@ async function renderHostSettings() {
     else lines.push('DuckDNS: not set up.');
   }
   $('#host-status').textContent = lines.join('\n');
-  const offered = Object.values(st.updates || {}).map((u) => `${u.version} for ${u.platform === 'win32' ? 'Windows' : 'Linux'}`);
-  $('#update-status').textContent = offered.length ? `Offering ${offered.join(' and ')}.` : 'No update offered yet.';
+  const where = { win32: 'for Windows', linux: 'for Linux', code: '(small update)' };
+  const offered = Object.values(st.updates || {}).map((u) => `${u.version} ${where[u.platform]}`);
+  $('#update-status').textContent = offered.length ? `Offering ${offered.join(', ')}.` : 'No update offered yet.';
   $('#update-publish').disabled = !st.running;
+  const code = st.updates && st.updates.code;
+  $('#update-code').textContent = st.ownCode ? `Send out ${st.ownCode}` : 'Send out this version';
+  $('#update-code').disabled = !st.running || !st.ownCode || !!(code && code.version === st.ownCode && code.electron === (Updater.info && Updater.info.electron));
   // Friends (host only)
   const box = $('#members');
   $('#members-group').classList.toggle('hidden', !S.isOwner);
@@ -983,7 +1000,8 @@ function wireSocial() {
     renderHostSettings();
     applyConnection();
   };
-  $('#update-publish').onclick = publishUpdate;
+  $('#update-publish').onclick = () => publishUpdate(false);
+  $('#update-code').onclick = () => publishUpdate(true);
   $('#send-log').onclick = sendLog;
   $('#host-apply').onclick = () => {
     const port = +$('#set-port').value;

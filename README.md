@@ -25,7 +25,8 @@ Downloads are on the **[latest release](https://github.com/Fishbone-Dev/choopa-c
    **More info → Run anyway**.
 3. Choopa Chat opens when it's installed and is in the Start menu from then on.
 
-Rather not install? `ChoopaChat-x.y.z-Windows-portable.exe` runs as it is, but doesn't update itself.
+Rather not install? `ChoopaChat-x.y.z-Windows-portable.exe` runs as it is. It takes the host's small
+updates, but needs a new download when a full installer comes out.
 
 **Linux**
 1. Download `ChoopaChat-x.y.z-x86_64.AppImage` from the
@@ -99,11 +100,13 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
   to slide them back out.
 - **Sharing your screen:** your own preview only plays while Choopa Chat is the focused window, so
   a shared game doesn't show up twice. Hover it → the eye button hides it for good.
-- **Updates:** the host builds a new version (`npm run dist:win`), then Settings → Connection →
-  "Send out a new version…" and picks `dist/ChoopaChat-Setup-x.y.z.exe`. Everyone else gets a
+- **Updates:** the host updates their own app, then Settings → Connection → **Send out x.y.z**.
+  That sends only the app's own code (about 1 MB) to everyone, on Windows and Linux. When a new
+  version changes Electron (the part underneath), the host sends the full installer instead:
+  **Installer…** and pick `dist/ChoopaChat-Setup-x.y.z.exe` (or a `.AppImage`). Everyone else gets a
   Download button; the app checks the download is really from the host's server, then waits for
-  "Restart now" (in a call it says "Leave call & restart"). Quitting the app installs it too. (Only the installed
-  app updates itself; the portable exe just shows a notice.)
+  "Restart now" (in a call it says "Leave call & restart"). Quitting the app installs it too. If a
+  small update ever fails to start, the app goes back to the version it had.
 - Closing the window keeps the app in the tray so friends can still reach you (Settings → App).
 
 ## Privacy
