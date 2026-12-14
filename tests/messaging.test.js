@@ -214,7 +214,7 @@ H.app.whenReady().then(async () => {
   const logFile = path.join(H.app.getPath('userData'), 'logs', 'choopa.log');
   const logText = fs.readFileSync(logFile, 'utf8');
   check('The app keeps a log file', logText.includes('starting'));
-  check('The host\'s log says who connected, with their version', /server: Alex \([0-9a-f]{16}\) connected: Choopa Chat \d+\.\d+\.\d+ on linux/.test(logText) && /server: join request: Jo/.test(logText));
+  check('The host\'s log says who connected, with their version', /server: Alex \([0-9a-f]{16}\) connected from this PC: Choopa Chat \d+\.\d+\.\d+ on linux/.test(logText) && /server: join request from this PC: Jo/.test(logText));
   check('Calls log how people connected and the audio setup', /peer [0-9a-f]{16}: connected via /.test(logText) && /audio \(joined a call\): mic "/.test(logText));
   check('…and call quality', /peer [0-9a-f]{16}: .*ping \d+ ms.*audio in: loss [\d.]+%, jitter \d+ ms, filled in [\d.]+%/.test(logText));
   const aliceId = await H.idOf(sam, 'Alex');

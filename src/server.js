@@ -520,7 +520,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     }
     function goOnline(s) {
       s.state = 'ok';
-      log(`${s.name} (${s.id}) connected: Choopa Chat ${s.ver} on ${s.os}`);
+      log(`${s.name} (${s.id}) connected from ${s.ip}: Choopa Chat ${s.ver} on ${s.os}`);
       const m = S.members[s.id];
       m.name = s.name;
       if (s.avatarSet) m.avatar = s.avatar;
@@ -544,7 +544,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       s.ver = typeof m.v === 'string' ? m.v.slice(0, 20) : 'unknown version';
       s.os = typeof m.os === 'string' ? m.os.slice(0, 40) : 'unknown system';
       const mem = S.members[s.id];
-      if (mem && mem.status === 'blocked') { log(`blocked person tried to connect: ${s.name} (${s.id})`); send(s, { t: 'blocked' }); return s.ws.close(4005, 'blocked'); }
+      if (mem && mem.status === 'blocked') { log(`blocked person tried to connect from ${s.ip}: ${s.name} (${s.id})`); send(s, { t: 'blocked' }); return s.ws.close(4005, 'blocked'); }
       const old = sessions.get(s.id);
       if (old) { old.ws.close(4009, 'replaced'); dropSession(old); }
       if (mem && mem.status === 'approved') { sessions.set(s.id, s); return goOnline(s); }
@@ -554,7 +554,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       }
       sessions.set(s.id, s);
       s.state = 'pending';
-      log(`join request: ${s.name} (${s.id}), Choopa Chat ${s.ver} on ${s.os}`);
+      log(`join request from ${s.ip}: ${s.name} (${s.id}), Choopa Chat ${s.ver} on ${s.os}`);
       send(s, { t: 'pending', code: s.code });
       pushAdmin();
     }
@@ -751,8 +751,23 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     }
 
     // ---- connections
-    wss.on('connection', (ws) => {
-      const s = { ws, state: 'hello', id: null, keys: null, sendSeq: 0, recvSeq: 0, call: null };
+    // Every incoming connection goes in the host's log with its address, at most once a
+    // minute per address so someone knocking over and over can't fill it
+    const seenIps = new Map(); // ip -> { at, more }
+    function logIncoming(ip) {
+      const now = Date.now(), e = seenIps.get(ip);
+      if (e && now - e.at < 60000) { e.more++; return false; }
+      if (seenIps.size > 500) for (const [k, v] of seenIps) if (now - v.at >= 60000) seenIps.delete(k);
+      log(`incoming connection from ${ip}${e && e.more ? ` (and ${e.more} more in the minute before)` : ''}`);
+      seenIps.set(ip, { at: now, more: 0 });
+      return true;
+    }
+    wss.on('connection', (ws, req) => {
+      const raw = String((req && req.socket.remoteAddress) || 'unknown').replace(/^::ffff:/, '');
+      const local = raw === '127.0.0.1' || raw === '::1';
+      const s = { ws, state: 'hello', id: null, keys: null, sendSeq: 0, recvSeq: 0, call: null, ip: local ? 'this PC' : raw };
+      const logged = !local && logIncoming(raw);
+      ws.on('close', (code) => { if (logged && !s.id) log(`${raw} left without logging in (${code === 4001 ? 'no handshake' : code === 4003 ? 'wrong key proof' : code === 4002 ? 'not speaking Choopa Chat' : `code ${code}`})`); });
       ws.isAlive = true;
       ws.on('pong', () => (ws.isAlive = true));
       const authTimer = setTimeout(() => { if (!s.keys) ws.close(4001, 'handshake timeout'); }, 10000);
@@ -793,7 +808,8 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
           if (s.state === 'login') { if (msg.t === 'login') login(s, msg); return; }
           if (s.state === 'ok') handle(s, msg, bin);
         } catch (e) {
-          console.error('server: message failed', e);
+          // Junk before the handshake is someone else knocking (logged once above), not a bug
+          if (s.keys) console.error('server: message failed', e);
           ws.close(4002, 'protocol');
         }
       });

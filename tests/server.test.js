@@ -246,6 +246,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const h3 = await a3.wait('history');
   check('…history too', h3 && h3.msgs.length === 3, h3 && h3.msgs.length);
   srv.close();
+  await sleep(600);
+
+  console.log('Host log');
+  const lines = [];
+  srv = await startServer({ port, dir, ownerPub: host.b64, log: (t) => lines.push(t) });
+  const lan = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal);
+  if (lan) {
+    const WebSocket = require('ws');
+    const knock = () => new Promise((r) => { const ws = new WebSocket(`ws://${lan.address}:${port}`); ws.on('open', () => ws.send('hi')); ws.on('close', r); ws.on('error', r); });
+    await knock(); await knock(); await sleep(200);
+    check('Incoming connections are logged with their address', lines.filter((l) => l === `incoming connection from ${lan.address}`).length === 1, lines.join(' | '));
+    check('…and ones that don\'t log in say why', lines.includes(`${lan.address} left without logging in (not speaking Choopa Chat)`));
+  } else console.log('  (no network address to test from)');
+  await connect(port, alex, 'Alex').then((c) => c.wait('welcome'));
+  await sleep(100);
+  check('The host\'s own PC isn\'t logged as incoming; people show where they connected from', !lines.some((l) => l.includes('incoming connection from 127.0.0.1')) && lines.some((l) => l.includes('connected from this PC: Choopa Chat')), lines.join(' | '));
+  srv.close();
   console.log(`\n${failed ? failed + ' failed' : 'all passed'}`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });
