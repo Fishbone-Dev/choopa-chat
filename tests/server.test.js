@@ -282,6 +282,58 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check('Only the host can start one', await (async () => { a4.send({ t: 'net-test', id: host.id }); return !(await a4.wait('net-test', () => true, 500)); })());
     h.ws.close(); a4.ws.close();
   }
+  console.log('Abuse');
+  {
+    const WebSocket = require('ws');
+    const lines2 = [];
+    srv.close(); await sleep(600);
+    srv = await startServer({ port, dir, ownerPub: host.b64, log: (t) => lines2.push(t) });
+    const h = await connect(port, host, 'Host'); await h.wait('welcome');
+    const A = await connect(port, alex, 'Alex'); await A.wait('welcome');
+    const J = await connect(port, jo, 'Jo');
+    if (await J.wait('pending', () => true, 500)) h.send({ t: 'approve', id: jo.id, allow: true }); // removed earlier
+    await J.wait('welcome');
+    const key = { iv: 'AAAA', k: 'AAAA' }, keys = { [alex.id]: key, [jo.id]: key, [host.id]: key };
+    const mid = crypto.randomBytes(8).toString('hex');
+    A.send({ t: 'gm', mid, iv: 'AA', ct: 'real', keys }); await J.wait('gm', (m) => m.m.mid === mid);
+    J.send({ t: 'gm', mid, iv: 'AA', ct: 'fake', keys });
+    check('Nobody can reuse someone else\'s group message id', !(await h.wait('gm', (m) => m.m.mid === mid && m.m.from === jo.id, 500)));
+    const dmid = crypto.randomBytes(8).toString('hex');
+    A.send({ t: 'dm', to: jo.id, mid: dmid, iv: 'AA', ct: 'real' }); await J.wait('dm', (m) => m.m.mid === dmid);
+    J.send({ t: 'dm', to: alex.id, mid: dmid, iv: 'AA', ct: 'fake' });
+    check('…or a DM\'s id', !(await A.wait('dm', (m) => m.m.mid === dmid && m.m.from === jo.id, 500)));
+    J.send({ t: 'profile', name: ' ALEX ' });
+    const pf = await J.wait('profile-fail', () => true, 1000);
+    check('Nobody can rename themselves to a friend\'s name (any case or spacing)', pf && pf.name === 'Jo', JSON.stringify(pf));
+    J.send({ t: 'profile', name: 'Jo\u202eA' }); await sleep(200);
+    check('Invisible and direction-changing characters are taken out of names', (await h.wait('roster', (m) => m.users.some((u) => u.name === 'JoA'), 1000)) !== null);
+    const lan = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal);
+    const nb = identity();
+    const newbie = await connect(port, nb, 'alex', { v: 'x\ninjected', host: lan ? lan.address : '127.0.0.1' });
+    const pend = await h.wait('admin', (m) => m.requests.some((r) => r.id === nb.id), 1000);
+    check('A newcomer with a taken name gets a different one', pend && pend.requests.find((r) => r.id === nb.id).name === 'alex 2', pend && JSON.stringify(pend.requests.map((r) => r.name)));
+    check('Text from strangers can\'t add lines to the log', lines2.some((l) => l.includes('x?injected')) && !lines2.some((l) => l.includes('\n')));
+    newbie.ws.close();
+    if (lan) {
+      const two = [];
+      for (let i = 0; i < 3; i++) { const c = await connect(port, identity(), 'w' + i, { host: lan.address }); two.push(c); await sleep(50); }
+      check('One address can only have 2 join requests waiting', !!(await two[2].wait('busy', () => true, 800)) && !two[0].has('busy'));
+      for (const c of two) c.ws.close();
+      await sleep(200);
+      const more = [];
+      for (let i = 0; i < 4; i++) { const c = await connect(port, identity(), 'r' + i, { host: lan.address }); more.push(c); await sleep(30); c.ws.close(); await sleep(30); }
+      check('…and only a few join requests every 10 minutes', more.some((c) => c.has('busy')));
+    }
+    const socks = await Promise.all(Array.from({ length: 30 }, () => new Promise((r) => { const w = new WebSocket(`ws://127.0.0.1:${port}`); w.on('open', () => r(w)); w.on('error', () => r(w)); })));
+    await sleep(300);
+    check('One address can\'t hold more than 20 connections that never log in', socks.filter((w) => w.readyState === 1).length <= 20, `${socks.filter((w) => w.readyState === 1).length} open`);
+    for (const w of socks) w.terminate();
+    await sleep(200);
+    for (let i = 0; i < 60; i++) J.send({ t: 'gm', mid: crypto.randomBytes(8).toString('hex'), iv: 'AA', ct: 'spam', keys });
+    await sleep(500);
+    check('Someone sending too fast is slowed down', A.msgs.filter((m) => m.t === 'gm' && m.m.ct === 'spam').length <= 40 && lines2.some((l) => l.includes('sending too fast')));
+    h.ws.close(); A.ws.close(); J.ws.close();
+  }
   srv.close();
   console.log(`\n${failed ? failed + ' failed' : 'all passed'}`);
   process.exit(failed ? 1 : 0);

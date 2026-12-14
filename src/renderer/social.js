@@ -127,7 +127,12 @@ async function onNet(m, bin) {
     case 'typing': return onTyping(m);
     case 'unreact': return onUnreact(m);
     case 'up-done': case 'up-fail': case 'chunk': case 'get-fail': return Files.onMsg(m, bin);
-    case 'net-test': return runNetTest(m);
+    case 'profile-fail': { // that name is taken: keep the one the server has
+      if (typeof m.name === 'string' && m.name) { S.me.name = m.name; store.set('name', m.name); if ($('#set-name')) $('#set-name').value = m.name; renderAvatarPickers(); renderNav(); render(); }
+      if (m.error) toast(String(m.error), true);
+      break;
+    }
+        case 'net-test': return runNetTest(m);
     case 'net-test-result': return onNetTestResult(m);
     case 'update': return Updater.onOffer(m.u);
     case 'upd-chunk': return Updater.onChunk(m, bin);

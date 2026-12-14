@@ -11,9 +11,9 @@ function identity() {
 }
 
 // Resolves once logged in (or when the server closes the connection)
-function connect(port, me, name, { badProof = false, avatar, v } = {}) {
+function connect(port, me, name, { badProof = false, avatar, v, host = '127.0.0.1' } = {}) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const ws = new WebSocket(`ws://${host}:${port}`);
     const c = { ws, msgs: [], me, sendSeq: 0, recvSeq: 0, closed: null, keys: null };
     c.send = (obj, bin) => c.ws.send(P.seal(c.keys.c2s, c.sendSeq++, obj, bin));
     c.wait = async (t, pred = () => true, ms = 2000) => {

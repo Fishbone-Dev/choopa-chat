@@ -15,6 +15,12 @@ const P = require('./proto');
 const MAX_IN_CALL = 6;
 const MAX_FRAME = 1024 * 1024;
 const MAX_PENDING = 5;
+const PENDING_PER_IP = 2;           // join requests waiting from one address
+const PENDING_MS = 30 * 60 * 1000;  // a join request nobody answered closes after this (the app asks again)
+const JOIN_TRIES = 6;               // join requests per address per 10 minutes
+const PRELOGIN_PER_IP = 20;         // connections from one address that haven't logged in yet
+const WRITES_PER_10S = 40;          // messages, edits, reactions, calls, name changes per person
+const FILES_PER_PERSON = 1024 * 1024 * 1024; // past this a person's own oldest files make room
 const RING_MS = 30000;
 const MAX_FILE = 100 * 1024 * 1024;
 const FILES_CAP = 5 * 1024 * 1024 * 1024; // oldest files are dropped past this
@@ -26,7 +32,13 @@ const MAX_MY_REACTS = 12;   // per person per message
 const NAME_MAX = 32;
 
 const validAvatar = (d) => (typeof d === 'string' && d.length < 150000 && /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(d) ? d : null);
-const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim().slice(0, NAME_MAX) || 'Guest';
+// Invisible and direction-changing characters out, so a name can't hide what it really says
+const cleanName = (n) => String(n || '').replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
+  .replace(/\s+/g, ' ').trim().slice(0, NAME_MAX) || 'Guest';
+// What two names count as the same by: case, spaces and dots don't matter
+const nameKey = (n) => String(n).normalize('NFKC').toLowerCase().replace(/[\s._\-]/g, '');
+// Text from a stranger that goes in the log: one line, printable
+const logText = (v, max) => String(v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '?').slice(0, max);
 const isId = (s) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -174,6 +186,18 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     }
     setOwner(ownerPub);
 
+    // ---- names: nobody can take a name someone else already has
+    function nameTaken(id, name) {
+      const k = nameKey(name);
+      return Object.values(S.members).some((x) => x.id !== id && x.status !== 'blocked' && nameKey(x.name || '') === k) ||
+        [...sessions.values()].some((x) => x.id !== id && x.state === 'pending' && nameKey(x.name || '') === k);
+    }
+    function freeName(id, wanted, fallback) {
+      if (!nameTaken(id, wanted)) return wanted;
+      if (fallback && !nameTaken(id, fallback)) return fallback;
+      for (let i = 2; ; i++) { const n = `${wanted.slice(0, NAME_MAX - 4)} ${i}`; if (!nameTaken(id, n)) return n; }
+    }
+
     // ---- conversations
     const convKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
     // Calls fn(otherId, msg) for each message from the other person this one hasn't read yet, newest first
@@ -260,6 +284,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         keys[id] = { iv: k.iv, k: k.k };
       }
       if (!keys[s.id]) return;
+      if (db.group.some((g) => g.mid === m.mid)) return; // ids are how apps find a message: never two the same
       const ids = Object.keys(keys);
       if (m.fid) grant(m.fid, s.id, ids.filter((id) => id !== s.id));
       const msg = { mid: m.mid, from: s.id, ts: 0, iv: m.iv, ct: m.ct, keys };
@@ -430,6 +455,10 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         if (f) return send(s, { t: 'up-fail', fid, error: 'duplicate' });
         if (!Number.isSafeInteger(size) || size < 1 || size > MAX_FILE) return fail('File is too big (100 MB max).');
         if (n !== Math.ceil(size / P.CHUNK)) return fail('bad chunking');
+        // Someone over their share makes room from their own oldest files first
+        const mine = Object.entries(db.files).filter(([, x]) => x.owner === s.id && x.done).sort((a, b) => a[1].created - b[1].created);
+        let used = mine.reduce((t, [, x]) => t + (x.bytes || 0), 0);
+        while (used + size > FILES_PER_PERSON && mine.length) { const [old, x] = mine.shift(); used -= x.bytes || 0; dropFile(old); }
         makeRoom(size + n * 16);
         f = db.files[fid] = { owner: s.id, size, n, bytes: 0, got: 0, done: false, created: Date.now(), allowed: [] };
         try { fs.writeFileSync(db.filePath(fid), Buffer.alloc(0)); } catch { return fail("The host's disk refused the file."); }
@@ -516,6 +545,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
 
     // ---- session lifecycle
     function dropSession(s) {
+      clearTimeout(s.pendingTimer);
       if (!s.id || sessions.get(s.id) !== s) return;
       sessions.delete(s.id);
       const was = s.state;
@@ -525,7 +555,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       for (const [k, x] of [...knocks]) if (x.from === s.id) endKnock(k, 'cancelled');
       for (const [fid, f] of Object.entries(db.files)) if (f.owner === s.id && !f.done) dropFile(fid);
       const m = S.members[s.id];
-      const why = stopping ? 'server stopped' : { 1000: 'closed the app', 1001: 'closed the app', 1005: 'closed the connection', 1006: 'connection dropped', 4009: 'connected again elsewhere' }[s.closeCode] || (s.closeCode ? `code ${s.closeCode}` : 'disconnected by the server');
+      const why = stopping ? 'server stopped' : { 1000: 'closed the app', 1001: 'closed the app', 1005: 'closed the connection', 1006: 'connection dropped', 4009: 'connected again elsewhere', 4010: 'join request expired', 4008: 'turned away (too many requests)' }[s.closeCode] || (s.closeCode ? `code ${s.closeCode}` : 'disconnected by the server');
       log(`${s.name} (${s.id}) went offline: ${why}`);
       if (m && was === 'ok') { m.seen = Date.now(); db.saveState(); }
       if (was === 'pending') pushAdmin();
@@ -550,23 +580,25 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     }
     function login(s, m) {
       s.id = P.idOf(s.pub);
-      s.name = cleanName(m.name);
+      s.name = freeName(P.idOf(s.pub), cleanName(m.name), (S.members[P.idOf(s.pub)] || {}).name);
       s.avatarSet = 'avatar' in m;
       s.avatar = validAvatar(m.avatar);
       s.code = P.codeOf(s.pub, sPub);
-      s.ver = typeof m.v === 'string' ? m.v.slice(0, 20) : 'unknown version';
-      s.os = typeof m.os === 'string' ? m.os.slice(0, 40) : 'unknown system';
+      s.ver = typeof m.v === 'string' ? logText(m.v, 20) : 'unknown version';
+      s.os = typeof m.os === 'string' ? logText(m.os, 40) : 'unknown system';
       const mem = S.members[s.id];
       if (mem && mem.status === 'blocked') { log(`blocked person tried to connect from ${s.ip}: ${s.name} (${s.id})`); send(s, { t: 'blocked' }); return s.ws.close(4005, 'blocked'); }
       const old = sessions.get(s.id);
       if (old) { old.ws.close(4009, 'replaced'); dropSession(old); }
       if (mem && mem.status === 'approved') { sessions.set(s.id, s); return goOnline(s); }
-      if ([...sessions.values()].filter((x) => x.state === 'pending').length >= MAX_PENDING) {
+      const waiting = [...sessions.values()].filter((x) => x.state === 'pending');
+      if (waiting.length >= MAX_PENDING || (!s.local && (waiting.filter((x) => x.ip === s.ip).length >= PENDING_PER_IP || !joinTry(s.ip)))) {
         send(s, { t: 'busy' });
         return s.ws.close(4008, 'busy');
       }
       sessions.set(s.id, s);
       s.state = 'pending';
+      s.pendingTimer = setTimeout(() => { if (s.state === 'pending') s.ws.close(4010, 'request expired'); }, PENDING_MS);
       log(`join request from ${s.ip}: ${s.name} (${s.id}), Choopa Chat ${s.ver} on ${s.os}`);
       send(s, { t: 'pending', code: s.code });
       pushAdmin();
@@ -574,11 +606,25 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
 
     // ---- messages from an approved, online person
     const approvedMember = (id) => isId(id) && Object.hasOwn(S.members, id) && S.members[id].status === 'approved';
+    // A friend gone bad can't spam the group's history away or flood someone with calls
+    const LIMITED = new Set(['profile', 'call', 'dm', 'gm', 'dm-edit', 'gm-edit', 'react', 'unreact', 'join', 'net-test']);
+    function overLimit(s) {
+      const now = Date.now();
+      if (now - (s.winAt || 0) > 10000) { s.winAt = now; s.writes = 0; s.warned = false; }
+      if (++s.writes <= WRITES_PER_10S) return false;
+      if (!s.warned) { s.warned = true; log(`${s.name} (${s.id}) is sending too fast; ignoring them for a few seconds`); }
+      return true;
+    }
     function handle(s, m, bin) {
+      if (LIMITED.has(m.t) && overLimit(s)) return;
       switch (m.t) {
         case 'profile': {
           const mem = S.members[s.id];
-          if ('name' in m) { mem.name = s.name = cleanName(m.name); pushRoster(); }
+          if ('name' in m) {
+            const name = cleanName(m.name);
+            if (nameTaken(s.id, name)) send(s, { t: 'profile-fail', name: mem.name, error: `Someone here is already called ${name}.` });
+            else { mem.name = s.name = name; pushRoster(); }
+          }
           if ('avatar' in m) {
             mem.avatar = validAvatar(m.avatar);
             for (const o of online()) send(o, { t: 'avatar', id: s.id, d: mem.avatar });
@@ -644,6 +690,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
           const to = m.to;
           if (to === s.id || !approvedMember(to)) return;
           if (!validSealed(m)) return;
+          if ((db.convs.get(convKey(s.id, to)) || []).some((x) => x.mid === m.mid)) return; // never two the same id
           if (m.fid) grant(m.fid, s.id, [to]);
           const msg = { mid: m.mid, from: s.id, to, ts: 0, iv: m.iv, ct: m.ct };
           // remembered so deleting the message also deletes its file
@@ -804,6 +851,19 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       if (t.owner.state === 'ok') send(t.owner, r);
     }
 
+    // Join requests per address (a stranger with endless new keys can't flood the host's screen)
+    const joinTries = new Map(); // ip -> times
+    function joinTry(ip) {
+      const now = Date.now();
+      const t = (joinTries.get(ip) || []).filter((x) => now - x < 600000);
+      if (joinTries.size > 500) for (const [k, v] of joinTries) if (!v.some((x) => now - x < 600000)) joinTries.delete(k);
+      if (t.length >= JOIN_TRIES) { joinTries.set(ip, t); return false; }
+      t.push(now);
+      joinTries.set(ip, t);
+      return true;
+    }
+    const preLogin = new Map(); // ip -> connections that haven't logged in yet
+
     // ---- connections
     // Every incoming connection goes in the host's log with its address, at most once a
     // minute per address so someone knocking over and over can't fill it
@@ -819,8 +879,14 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     wss.on('connection', (ws, req) => {
       const raw = String((req && req.socket.remoteAddress) || 'unknown').replace(/^::ffff:/, '');
       const local = raw === '127.0.0.1' || raw === '::1';
-      const s = { ws, state: 'hello', id: null, keys: null, sendSeq: 0, recvSeq: 0, call: null, ip: local ? 'this PC' : raw };
+      const s = { ws, state: 'hello', id: null, keys: null, sendSeq: 0, recvSeq: 0, call: null, ip: local ? 'this PC' : raw, local };
       const logged = !local && logIncoming(raw);
+      // Until it has logged in, a connection counts against its address
+      preLogin.set(raw, (preLogin.get(raw) || 0) + 1);
+      let counted = true;
+      s.loggedIn = () => { if (counted) { counted = false; const n = preLogin.get(raw) - 1; if (n > 0) preLogin.set(raw, n); else preLogin.delete(raw); } };
+      ws.on('close', () => s.loggedIn());
+      if (preLogin.get(raw) > PRELOGIN_PER_IP) { ws.terminate(); return; }
       ws.on('close', (code) => { if (logged && !s.id) log(`${raw} left without logging in (${code === 4001 ? 'no handshake' : code === 4003 ? 'wrong key proof' : code === 4002 ? 'not speaking Choopa Chat' : `code ${code}`})`); });
       ws.isAlive = true;
       ws.netSocket = req && req.socket;
@@ -860,7 +926,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
           let frame;
           try { frame = P.open(s.keys.c2s, s.recvSeq++, raw); } catch { return ws.close(4007, 'bad frame'); }
           const { msg, bin } = frame;
-          if (s.state === 'login') { if (msg.t === 'login') login(s, msg); return; }
+          if (s.state === 'login') { if (msg.t === 'login') { s.loggedIn(); login(s, msg); } return; }
           if (s.state === 'ok') handle(s, msg, bin);
         } catch (e) {
           // Junk before the handshake is someone else knocking (logged once above), not a bug

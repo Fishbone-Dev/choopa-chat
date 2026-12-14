@@ -601,6 +601,7 @@ async function onDm(raw) {
   const m = await openDm(raw);
   const c = conv(peer);
   const i = c.msgs.findIndex((x) => x.mid === m.mid);
+  if (i >= 0 && c.msgs[i].from !== m.from) return; // someone reusing another person's message id
   if (i >= 0) { m.localUrl = c.msgs[i].localUrl; c.msgs[i] = m; } // our own message, now stored
   else if (c.loaded) c.msgs.push(m);
   const viewing = S.view === 'dm' && S.dm === peer;
@@ -906,7 +907,7 @@ async function onDmEdit(raw) {
   const id = raw.to === GROUP ? GROUP : raw.from === Me.id ? raw.to : raw.from;
   const c = conv(id);
   const i = c.msgs.findIndex((x) => x.mid === raw.mid);
-  if (i < 0) return;
+  if (i < 0 || c.msgs[i].from !== raw.from) return; // only the person who wrote it can change it
   const m = await openDm(raw);
   if (m.broken) return;
   m.localUrl = c.msgs[i].localUrl;
