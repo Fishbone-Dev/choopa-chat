@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('choopa', {
   contextMenu: (items, x, y) => ipcRenderer.send('menu', { items, x, y }),
   onMenuPick: (cb) => ipcRenderer.on('menu-pick', (_e, id) => cb(id)),
   log: (level, text) => ipcRenderer.send('log:write', level, text),
+  netTest: (o) => ipcRenderer.invoke('net:test', o),
   logs: {
     read: () => ipcRenderer.invoke('log:read'),
     open: () => ipcRenderer.invoke('log:open'),

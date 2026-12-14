@@ -65,12 +65,15 @@ function ipv6Bytes(a) {
 
 // Listens on UDP `port` (IPv4 and IPv6). Never throws: if the port can't be
 // opened, calls just fall back to direct LAN paths and onError says why.
-function startStun(port, onError = () => {}) {
+// onRequest gets each valid request's transaction id (the connection test counts them).
+function startStun(port, onError = () => {}, onRequest = () => {}) {
   const open = (type) => new Promise((resolve) => {
     const sock = dgram.createSocket({ type, reuseAddr: false });
     sock.on('message', (msg, rinfo) => {
       const out = response(msg, rinfo.address, rinfo.port);
-      if (out) sock.send(out, rinfo.port, rinfo.address);
+      if (!out) return;
+      onRequest(msg.subarray(8, 20));
+      sock.send(out, rinfo.port, rinfo.address);
     });
     sock.once('error', (e) => { try { sock.close(); } catch {} resolve({ error: e }); });
     sock.bind(port, type === 'udp6' ? '::' : '0.0.0.0', () => resolve({ sock }));

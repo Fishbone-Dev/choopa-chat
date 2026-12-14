@@ -127,6 +127,8 @@ async function onNet(m, bin) {
     case 'typing': return onTyping(m);
     case 'unreact': return onUnreact(m);
     case 'up-done': case 'up-fail': case 'chunk': case 'get-fail': return Files.onMsg(m, bin);
+    case 'net-test': return runNetTest(m);
+    case 'net-test-result': return onNetTestResult(m);
     case 'update': return Updater.onOffer(m.u);
     case 'upd-chunk': return Updater.onChunk(m, bin);
     case 'upd-fail': return Updater.offer && m.version === Updater.offer.version && Updater.fail("The host stopped offering that update.");
@@ -867,10 +869,49 @@ async function renderHostSettings() {
   for (const m of mems) {
     const u = S.users.get(m.id);
     if (m.status === 'blocked') box.appendChild(memberRow(m.name, 'Denied', [['Unblock', () => Net.send({ t: 'remove', id: m.id })]]));
-    else box.appendChild(memberRow(m.name, u && u.online ? 'Online' : m.seen ? 'Seen ' + ago(m.seen) : 'Never connected',
-      [['Remove', () => { if (confirm(`Remove ${m.name}? They'll have to ask to join again.`)) Net.send({ t: 'remove', id: m.id }); }]], u && u.avatar));
+    else {
+      const test = NetTests.get(m.id), online = u && u.online;
+      const actions = online ? [[test && test.running ? 'Testing…' : 'Test connection', () => startNetTest(m.id)]] : [];
+      actions.push(['Remove', () => { if (confirm(`Remove ${m.name}? They'll have to ask to join again.`)) Net.send({ t: 'remove', id: m.id }); }]);
+      const row = memberRow(m.name, (online ? 'Online' : m.seen ? 'Seen ' + ago(m.seen) : 'Never connected') + (test ? ' · ' + netTestText(test) : ''), actions, u && u.avatar);
+      if (test && test.running) row.querySelector('button').disabled = true;
+      box.appendChild(row);
+    }
   }
 }
+// ---------------------------------------------------------------- connection test
+// Host: "Test connection" on a friend. Their app sends about 200 small UDP packets to the
+// server's port (the kind calls use); the result splits the loss by direction.
+const NetTests = new Map(); // id -> { running } or the result
+function startNetTest(id) {
+  NetTests.set(id, { running: true });
+  Net.send({ t: 'net-test', id });
+  renderHostSettings();
+}
+function netTestText(r) {
+  if (r.running) return 'testing the connection (about 10 s)…';
+  if (r.error) return 'test: ' + r.error;
+  const pct = (a, b) => (b ? `${Math.round((1000 * (b - a)) / b) / 10}%` : '?');
+  if (!r.received) return 'test: nothing reached this PC over UDP (blocked on the way?)';
+  return `to you ${pct(r.received, r.sent)} lost, to them ${pct(r.got, r.received)} lost, ping ${r.min ?? '?'}–${r.max ?? '?'} ms (avg ${r.avg ?? '?'}), jitter ${r.jitter ?? '?'} ms`;
+}
+function onNetTestResult(m) {
+  NetTests.set(m.id, m);
+  toast(`Connection test with ${userName(m.id)}: ${netTestText(m)}`, !!m.error);
+  renderHostSettings();
+}
+// Friend: the host asked for a test
+async function runNetTest(m) {
+  const a = (Net.url || '').match(/^wss?:\/\/(\[[^\]]+\]|[^:/]+):(\d+)/);
+  let r;
+  try {
+    if (!a) throw new Error('no server address');
+    r = await api().netTest({ host: a[1].replace(/^\[|\]$/g, ''), port: +a[2], nonce: m.nonce, n: m.n, gap: m.gap });
+  } catch (e) { r = { error: "Couldn't run the test on their PC: " + e.message }; }
+  logLine(`connection test for the host: ${r.error || `${r.got} of ${r.sent} answered, ping ${r.min ?? '?'}–${r.max ?? '?'} ms, jitter ${r.jitter ?? '?'} ms`}`);
+  Net.send({ t: 'net-test-done', nonce: m.nonce, ...r });
+}
+
 function memberRow(name, sub, actions, avatar) {
   const row = document.createElement('div');
   row.className = 'member';

@@ -73,6 +73,13 @@ function makeStore(dir) {
 // every platform, 'code'). The server keeps one of each, signs its hash with the server
 // key (the one every app has pinned) and offers it to everyone.
 const UPDATE_MAX = 400 * 1024 * 1024;
+const atLeast = (v, min) => {
+  if (!isVersion(v)) return false;
+  const a = v.split('.').map(Number), b = min.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return true;
+};
+const NET_TEST_N = 200; // probes per connection test, 50 ms apart: about 10 s
 const isVersion = (v) => typeof v === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v);
 function signingKey(ecdh) {
   const pub = ecdh.getPublicKey(), b64u = (b) => Buffer.from(b).toString('base64url');
@@ -723,7 +730,29 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         case 'upd-get': streamUpdate(s, m.platform, m.version); break;
         case 'get': streamFile(s, m.fid); break;
 
+        case 'net-test-done': {
+          const t = netTests.get(String(m.nonce));
+          if (!t || t.id !== s.id) return;
+          finishNetTest(t, m);
+          break;
+        }
+
         // ---- host only
+        case 'net-test': {
+          if (s.id !== ownerId || !isId(m.id) || m.id === ownerId) return;
+          const p = sessions.get(m.id);
+          const fail = (error) => send(s, { t: 'net-test-result', id: m.id, error });
+          if (!p || p.state !== 'ok') return fail("They're not online.");
+          if (!atLeast(p.ver, '2.6.9')) return fail(`Their app (${p.ver}) is too old for this; it needs 2.6.9 or newer.`);
+          if ([...netTests.values()].some((t) => t.id === p.id)) return fail('A test with them is already running.');
+          const nonce = crypto.randomBytes(6).toString('hex');
+          const t = { nonce, id: p.id, name: p.name, owner: s, received: 0 };
+          t.timer = setTimeout(() => finishNetTest(t, { error: 'Their app didn\'t answer.' }), 40000);
+          netTests.set(nonce, t);
+          log(`connection test with ${p.name} (${p.id}) started`);
+          send(p, { t: 'net-test', nonce, n: NET_TEST_N, gap: 50 });
+          break;
+        }
         case 'approve': {
           if (s.id !== ownerId || !isId(m.id)) return;
           const p = sessions.get(m.id);
@@ -754,6 +783,25 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
           break;
         }
       }
+    }
+
+    // ---- connection test (nettest.js): the friend's app sends UDP probes to this port;
+    // the STUN server counts the ones that arrive, which splits the loss by direction
+    const netTests = new Map(); // nonce -> { id, name, owner, received, timer }
+    function finishNetTest(t, m) {
+      clearTimeout(t.timer);
+      netTests.delete(t.nonce);
+      const num = (x) => (Number.isFinite(x) && x >= 0 && x < 1e6 ? Math.round(x) : null);
+      const r = { t: 'net-test-result', id: t.id };
+      if (m.error) r.error = String(m.error).slice(0, 200);
+      else {
+        Object.assign(r, { sent: Math.min(num(m.sent) || 0, NET_TEST_N), received: t.received, got: Math.min(num(m.got) || 0, t.received) });
+        for (const k of ['min', 'avg', 'max', 'jitter']) r[k] = num(m[k]);
+        const pct = (a, b) => (b ? (100 * (b - a) / b).toFixed(1) : '?');
+        log(`connection test with ${t.name}: to this PC ${pct(r.received, r.sent)}% lost (${r.received} of ${r.sent}), back to them ${pct(r.got, r.received)}% lost (${r.got} of ${r.received}), ping ${r.min ?? '?'}–${r.max ?? '?'} ms (avg ${r.avg ?? '?'}), jitter ${r.jitter ?? '?'} ms`);
+      }
+      if (r.error) log(`connection test with ${t.name}: ${r.error}`);
+      if (t.owner.state === 'ok') send(t.owner, r);
     }
 
     // ---- connections
@@ -841,7 +889,10 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     }, 15000);
 
     // STUN on the same port number (UDP), see stun.js
-    const stun = startStun(port, (e) => console.warn(`STUN on UDP ${port} unavailable:`, e.message));
+    const stun = startStun(port, (e) => console.warn(`STUN on UDP ${port} unavailable:`, e.message), (txid) => {
+      const t = netTests.get(txid.subarray(0, 6).toString('hex'));
+      if (t) t.received++;
+    });
     wss.on('listening', () => resolve({
       port,
       setOwner,
@@ -853,6 +904,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
         clearInterval(heartbeat);
         for (const r of rings.values()) clearTimeout(r.timer);
         for (const k of knocks.values()) clearTimeout(k.timer);
+        for (const t of netTests.values()) clearTimeout(t.timer);
         for (const ws of wss.clients) ws.terminate();
         wss.close();
         stun.then((x) => x.close());

@@ -262,6 +262,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await connect(port, alex, 'Alex').then((c) => c.wait('welcome'));
   await sleep(100);
   check('The host\'s own PC isn\'t logged as incoming; people show where they connected from', !lines.some((l) => l.includes('incoming connection from 127.0.0.1')) && lines.some((l) => l.includes('connected from this PC: Choopa Chat')), lines.join(' | '));
+  console.log('Connection test');
+  {
+    const { probe } = require('../src/nettest');
+    const h = await connect(port, host, 'Host'); await h.wait('welcome');
+    const old = await connect(port, alex, 'Alex'); await old.wait('welcome');
+    h.send({ t: 'net-test', id: alex.id });
+    const tooOld = await h.wait('net-test-result');
+    check('Apps too old for the test are told apart', tooOld && /too old/.test(tooOld.error), tooOld && tooOld.error);
+    old.ws.close(); await sleep(200);
+    const a4 = await connect(port, alex, 'Alex', { v: '2.6.9' }); await a4.wait('welcome');
+    h.send({ t: 'net-test', id: alex.id });
+    const ask = await a4.wait('net-test');
+    check('The friend\'s app is asked to run it', !!ask && /^[0-9a-f]{12}$/.test(ask.nonce), JSON.stringify(ask));
+    const r = await probe({ host: '127.0.0.1', port, nonce: ask.nonce, n: 40, gap: 20, wait: 500 });
+    a4.send({ t: 'net-test-done', nonce: ask.nonce, ...r });
+    const res = await h.wait('net-test-result', () => true, 3000);
+    check('The host gets the result, split by direction', res && res.id === alex.id && res.sent === 40 && res.received === 40 && res.got === 40 && res.min !== null, JSON.stringify(res));
+    check('Only the host can start one', await (async () => { a4.send({ t: 'net-test', id: host.id }); return !(await a4.wait('net-test', () => true, 500)); })());
+    h.ws.close(); a4.ws.close();
+  }
   srv.close();
   console.log(`\n${failed ? failed + ' failed' : 'all passed'}`);
   process.exit(failed ? 1 : 0);

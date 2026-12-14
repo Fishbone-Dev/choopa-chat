@@ -419,6 +419,13 @@ ipcMain.handle('log:read', () => {
   const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
   return (read(LOG_OLD) + read(LOG_FILE)).slice(-1024 * 1024);
 });
+// Connection test the host asked for: UDP probes to the host's port (see nettest.js)
+ipcMain.handle('net:test', (_e, o) => {
+  const ok = o && typeof o.host === 'string' && o.host.length < 256 && Number.isInteger(o.port) && o.port > 0 && o.port < 65536 &&
+    /^[0-9a-f]{12}$/.test(o.nonce) && Number.isInteger(o.n) && o.n > 0 && o.n <= 500 && Number.isInteger(o.gap) && o.gap >= 20 && o.gap <= 200;
+  if (!ok) throw new Error('bad test');
+  return require('./nettest').probe(o);
+});
 ipcMain.handle('log:open', () => { fs.mkdirSync(LOG_DIR, { recursive: true }); return shell.openPath(LOG_DIR); });
 
 ipcMain.handle('win:show', () => showWindow());

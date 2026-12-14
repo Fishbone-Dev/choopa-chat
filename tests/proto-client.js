@@ -11,7 +11,7 @@ function identity() {
 }
 
 // Resolves once logged in (or when the server closes the connection)
-function connect(port, me, name, { badProof = false, avatar } = {}) {
+function connect(port, me, name, { badProof = false, avatar, v } = {}) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`);
     const c = { ws, msgs: [], me, sendSeq: 0, recvSeq: 0, closed: null, keys: null };
@@ -41,7 +41,7 @@ function connect(port, me, name, { badProof = false, avatar } = {}) {
         } else if (m.t === 'ok') {
           if (!P.proof(keys.mac, 'server', th).equals(Buffer.from(m.proof, 'base64'))) return reject(new Error('bad server proof'));
           c.keys = keys;
-          c.send({ t: 'login', name, ...(avatar ? { avatar } : {}) });
+          c.send({ t: 'login', name, ...(avatar ? { avatar } : {}), ...(v ? { v } : {}) });
           resolve(c);
         }
         return;

@@ -227,6 +227,13 @@ H.app.whenReady().then(async () => {
   check('…with the log in it', await run(sam, `(async()=>{const m=${sent};const t=await (await fetch(await Files.get(m.file))).text();return t.includes('connection: online')||t.includes('starting')})()`));
   await run(sam, 'openSettings()');
   check('The host\'s button opens the folder instead', await run(sam, `document.querySelector('#send-log').textContent`) === 'Open the log folder');
+  console.log('Connection test');
+  const rowOf = (name) => `[...document.querySelectorAll('#members .member')].find(r => r.querySelector('.mn').textContent === ${JSON.stringify(name)})`;
+  await run(sam, `${rowOf('Alex')}.querySelector('button').click(); true`);
+  check('The host can test a friend\'s connection from Settings', await waitFor(sam, `${rowOf('Alex')}.querySelector('.ms').textContent.includes('testing')`, 3000));
+  check('…and sees the loss each way and the ping', await waitFor(sam, `/to you 0% lost, to them 0% lost, ping \\d+–\\d+ ms/.test(${rowOf('Alex')}.querySelector('.ms').textContent)`, 25000),
+    await run(sam, `${rowOf('Alex')}.querySelector('.ms').textContent`));
+  check('…which also goes in the log', /server: connection test with Alex: to this PC 0\.0% lost \(200 of 200\)/.test(fs.readFileSync(logFile, 'utf8')));
   await run(sam, "document.querySelector('#settings').classList.add('hidden'); true");
 
   console.log('Removing a friend');
