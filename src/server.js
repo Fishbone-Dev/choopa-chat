@@ -320,7 +320,8 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
     const encLen = (f, i) => (i < f.n - 1 ? P.CHUNK : f.size - (f.n - 1) * P.CHUNK) + 16;
     // Don't flood the socket: calls' signaling shares it. False once this person is gone.
     async function roomToSend(s) {
-      while (s.ws.readyState === 1 && s.ws.bufferedAmount > 2 * 1024 * 1024) await sleep(15);
+      // Kept small so messages for this person (call setup, pings) don't wait behind a download
+      while (s.ws.readyState === 1 && s.ws.bufferedAmount > 1024 * 1024) await sleep(15);
       return s.ws.readyState === 1 && sessions.get(s.id) === s;
     }
     async function streamFile(s, fid) {
@@ -390,17 +391,22 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       const u = Object.hasOwn(updates, platform) ? updates[platform] : null;
       if (!u || u.version !== version || s.updating) return send(s, { t: 'upd-fail', version });
       s.updating = true;
-      let fd;
+      const what = `update ${version}${platform === 'code' ? ' (small)' : ''}`;
+      const t0 = Date.now();
+      log(`sending ${what} to ${s.name} (${s.id}), ${(u.size / 1048576).toFixed(1)} MB`);
+      let fd, i = 0;
       try {
         fd = fs.openSync(path.join(updDir, platform + '.bin'), 'r');
-        for (let i = 0; i < u.n; i++) {
-          if (updates[platform] !== u) return send(s, { t: 'upd-fail', version }); // replaced meanwhile
+        for (; i < u.n; i++) {
+          if (updates[platform] !== u) { log(`stopped sending ${what} to ${s.name}: a newer one replaced it`); return send(s, { t: 'upd-fail', version }); }
           const buf = Buffer.alloc(Math.min(P.CHUNK, u.size - i * P.CHUNK));
           fs.readSync(fd, buf, 0, buf.length, i * P.CHUNK);
-          if (!(await roomToSend(s))) return;
+          if (!(await roomToSend(s))) { log(`stopped sending ${what} to ${s.name} at ${Math.floor(100 * i / u.n)}%: they went offline`); return; }
           send(s, { t: 'upd-chunk', version, i, n: u.n }, buf);
         }
-      } catch { send(s, { t: 'upd-fail', version }); }
+        const secs = Math.max(1, (Date.now() - t0) / 1000);
+        log(`sent ${what} to ${s.name} in ${Math.round(secs)} s (${Math.round(u.size * 8 / secs / 1000)} kbps)`);
+      } catch (e) { log(`sending ${what} to ${s.name} failed at ${Math.floor(100 * i / u.n)}%: ${e.message}`); send(s, { t: 'upd-fail', version }); }
       finally { s.updating = false; if (fd !== undefined) fs.closeSync(fd); }
     }
 
@@ -512,7 +518,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       for (const [k, x] of [...knocks]) if (x.from === s.id) endKnock(k, 'cancelled');
       for (const [fid, f] of Object.entries(db.files)) if (f.owner === s.id && !f.done) dropFile(fid);
       const m = S.members[s.id];
-      const why = { 1000: 'closed the app', 1001: 'closed the app', 1005: 'closed the connection', 1006: 'connection dropped', 4009: 'connected again elsewhere' }[s.closeCode] || (s.closeCode ? `code ${s.closeCode}` : 'disconnected by the server');
+      const why = stopping ? 'server stopped' : { 1000: 'closed the app', 1001: 'closed the app', 1005: 'closed the connection', 1006: 'connection dropped', 4009: 'connected again elsewhere' }[s.closeCode] || (s.closeCode ? `code ${s.closeCode}` : 'disconnected by the server');
       log(`${s.name} (${s.id}) went offline: ${why}`);
       if (m && was === 'ok') { m.seen = Date.now(); db.saveState(); }
       if (was === 'pending') pushAdmin();
@@ -769,6 +775,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       const logged = !local && logIncoming(raw);
       ws.on('close', (code) => { if (logged && !s.id) log(`${raw} left without logging in (${code === 4001 ? 'no handshake' : code === 4003 ? 'wrong key proof' : code === 4002 ? 'not speaking Choopa Chat' : `code ${code}`})`); });
       ws.isAlive = true;
+      ws.netSocket = req && req.socket;
       ws.on('pong', () => (ws.isAlive = true));
       const authTimer = setTimeout(() => { if (!s.keys) ws.close(4001, 'handshake timeout'); }, 10000);
 
@@ -817,9 +824,17 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       ws.on('error', () => {});
     });
 
+    let stopping = false; // the host's app is quitting or restarting the server
     const heartbeat = setInterval(() => {
       for (const ws of wss.clients) {
-        if (!ws.isAlive) { ws.terminate(); continue; }
+        // A slow download can hold the pong back for longer than this: data still
+        // leaving the PC counts as alive too (a dead connection stops taking any)
+        const sock = ws.netSocket;
+        const sent = sock ? sock.bytesWritten - sock.writableLength : 0;
+        // (over 64 KB since the last check, more than ordinary chatter that the PC's own buffers would take)
+        const flowing = sent - (ws.lastSent || 0) > 64 * 1024;
+        ws.lastSent = sent;
+        if (!ws.isAlive && !flowing) { ws.terminate(); continue; }
         ws.isAlive = false;
         ws.ping();
       }
@@ -834,6 +849,7 @@ function startServer({ port = 47800, dir, ownerPub, log = () => {} }) {
       publishCode,
       updates: () => ({ ...updates }),
       close: () => {
+        stopping = true;
         clearInterval(heartbeat);
         for (const r of rings.values()) clearTimeout(r.timer);
         for (const k of knocks.values()) clearTimeout(k.timer);

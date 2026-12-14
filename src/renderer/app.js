@@ -1225,6 +1225,8 @@ async function callStats(p, pathOnly) {
   const kbps = (bytes) => Math.round(bytes * 8 / ms);
   const parts = [];
   if (pair && pair.currentRoundTripTime != null) parts.push(`ping ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
+  // What the connection thinks it can send to them; video is held under this
+  if (pair && pair.availableOutgoingBitrate) parts.push(`room to send ${Math.round(pair.availableOutgoingBitrate / 1000)} kbps`);
   for (const x of all) {
     if (x.type === 'inbound-rtp' && x.kind === 'audio') {
       const k = 'a' + x.ssrc;
@@ -1240,9 +1242,15 @@ async function callStats(p, pathOnly) {
       parts.push(`video in: ${x.frameWidth || 0}x${x.frameHeight || 0} ${Math.round(x.framesPerSecond || 0)} fps, dropped ${n.drop - o.drop}/${n.dec - o.dec}, loss ${pk ? (100 * (n.lost - o.lost) / pk).toFixed(1) : 0}%, ${kbps(n.bytes - o.bytes)} kbps`);
     } else if (x.type === 'outbound-rtp') {
       const k = 'o' + x.ssrc;
-      now[k] = { bytes: x.bytesSent || 0 };
-      const o = prev[k] || { bytes: 0 };
-      parts.push(`${x.kind} out: ${kbps(now[k].bytes - o.bytes)} kbps${x.qualityLimitationReason && x.qualityLimitationReason !== 'none' ? ` (limited by ${x.qualityLimitationReason})` : ''}`);
+      now[k] = { bytes: x.bytesSent || 0, pli: x.pliCount || 0 };
+      const o = prev[k] || { bytes: 0, pli: 0 };
+      const limit = x.qualityLimitationReason && x.qualityLimitationReason !== 'none' ? ` (limited by ${x.qualityLimitationReason})` : '';
+      if (x.kind === 'video') {
+        const codec = (cand(x.codecId).mimeType || '').replace('video/', '');
+        const back = all.find((y) => y.type === 'remote-inbound-rtp' && y.localId === x.id);
+        parts.push(`video out (${codec}${x.encoderImplementation ? ', ' + x.encoderImplementation : ''}): ${x.frameWidth || 0}x${x.frameHeight || 0} ${Math.round(x.framesPerSecond || 0)} fps, ${kbps(now[k].bytes - o.bytes)} kbps${limit}` +
+          (back ? `, they lost ${((back.fractionLost || 0) * 100).toFixed(1)}%` : '') + (now[k].pli > o.pli ? `, ${now[k].pli - o.pli} fresh-picture requests` : ''));
+      } else parts.push(`audio out: ${kbps(now[k].bytes - o.bytes)} kbps${limit}`);
     }
   }
   p.lastStats = now;

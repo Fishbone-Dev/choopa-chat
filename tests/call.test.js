@@ -62,6 +62,9 @@ H.app.whenReady().then(async () => {
   const framesFrom = async (w, name) => { let x; for (let i = 0; i < 20; i++) { x = await H.videoIn(w, name); if (x.frames > 10) break; await sleep(250); } return x; };
   const v = await framesFrom(sam, 'Alex');
   check('Sam receives Alex\'s screen', v.frames > 10 && v.width >= 1280, `${v.frames} frames, ${v.width}px wide`);
+  await run(alex, `Promise.all([...S.peers.values()].map((p) => callStats(p))).then(() => true)`);
+  const statLine = require('fs').readFileSync(require('path').join(H.app.getPath('userData'), 'logs', 'choopa.log'), 'utf8').split('\n').filter((l) => l.includes('video out (')).pop() || '';
+  check('The log says what the share is sent at', /room to send \d+ kbps/.test(statLine) && /video out \([A-Z0-9]+[^)]*\): \d+x\d+ \d+ fps, \d+ kbps/.test(statLine), statLine.replace(/^.*app: /, '').slice(0, 200));
   check('Screen tile shown', (await run(sam, `document.querySelectorAll('#stage video').length`)) === 1);
   check('Everyone shows as a bubble above the screen', await run(sam, `!document.querySelector('#bubbles').classList.contains('hidden') && document.querySelectorAll('#bubbles .bubble').length === 3`));
   check('Own preview pauses while the window isn\'t focused', await run(alex, `document.querySelector('.tile[data-id="me"]').classList.contains('paused') === !document.hasFocus()`));
