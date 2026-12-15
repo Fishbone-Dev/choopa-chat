@@ -140,7 +140,7 @@ function onCallData(from, data) {
   const p = S.peers.get(from);
   if (!p || !data) return;
   if (data.k === 'sdp' || data.k === 'ice') return p.signal(data);
-  if (data.k === 'state') { p.state = { ...p.state, ...data.s }; p.applyAudio(); render(); }
+  if (data.k === 'state') { p.state = { ...p.state, ...data.s }; p.applyAudio(); p.applyBuffers(); render(); }
   else if (data.k === 'chat') addCallChat(from, data);
   else if (data.k === 'chat-del') onCallChatDel(from, data.mid);
 }
@@ -155,6 +155,23 @@ function myState() {
 function sendState(to) { const d = { k: 'state', s: myState() }; to ? sendTo(to, d) : broadcast(d); }
 
 // ---------------------------------------------------------------- peers
+// A viewer holds screen shares this long before showing them, so packets lost on the
+// way can be sent again in time instead of the picture stuttering. Voice isn't held.
+const SHARE_BUFFER_MS = 300;
+
+// Video as VP9: much better than VP8 at the bitrates a weak line allows.
+// Sound as RED: each Opus packet also carries the one before, so a single lost
+// packet doesn't leave a gap.
+function preferCodecs(transceiver, kind) {
+  try {
+    const all = RTCRtpReceiver.getCapabilities(kind).codecs;
+    const first = kind === 'video'
+      ? all.filter((c) => c.mimeType === 'video/VP9' && (!/profile-id/.test(c.sdpFmtpLine || '') || /profile-id=0/.test(c.sdpFmtpLine)))
+      : all.filter((c) => c.mimeType === 'audio/red');
+    if (first.length) transceiver.setCodecPreferences([...first, ...all.filter((c) => !first.includes(c))]);
+  } catch (e) { console.warn('codec preference', e); }
+}
+
 class Peer {
   // initiator: true for the person who just joined. Only they send the first
   // offer; the existing member adds their tracks when answering. If both sides
@@ -212,6 +229,8 @@ class Peer {
       e.track.onunmute = () => render();
       e.track.onended = () => render();
       if (e.track.kind === 'audio') this.ensureAudio(stream, e.track);
+      if (e.transceiver) preferCodecs(e.transceiver, e.track.kind);
+      this.applyBuffers();
       render();
     };
 
@@ -259,6 +278,16 @@ class Peer {
 
   addScreen(stream) {
     this.screenSenders = stream.getTracks().map((t) => this.pc.addTrack(t, stream));
+    this.preferCodecs();
+  }
+  // Their screen share (picture and its sound) plays SHARE_BUFFER_MS late; everything else as soon as it arrives
+  applyBuffers() {
+    const screen = this.state.screen && this.streams.get(this.state.screen);
+    for (const r of this.pc.getReceivers()) {
+      if (!r.track || !('jitterBufferTarget' in r)) continue;
+      const want = screen && screen.getTracks().includes(r.track) ? SHARE_BUFFER_MS : null;
+      if (r.jitterBufferTarget !== want) { try { r.jitterBufferTarget = want; } catch {} }
+    }
   }
   removeScreen() {
     for (const s of this.screenSenders) { try { this.pc.removeTrack(s); } catch {} }
@@ -340,6 +369,13 @@ class Peer {
     if (S.micStream) for (const t of S.micStream.getTracks()) this.pc.addTrack(t, S.micStream);
     else if (initiating) this.pc.addTransceiver('audio', { direction: 'recvonly' }); // no mic: still offer, to hear the others
     if (S.screenStream) this.addScreen(S.screenStream);
+    this.preferCodecs();
+  }
+  preferCodecs() {
+    for (const t of this.pc.getTransceivers()) {
+      const kind = (t.sender.track && t.sender.track.kind) || (t.receiver.track && t.receiver.track.kind);
+      if (kind && !t.stopped) preferCodecs(t, kind);
+    }
   }
   close() {
     clearTimeout(this.watchdog);

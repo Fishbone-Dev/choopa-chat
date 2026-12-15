@@ -106,7 +106,8 @@ function setup() {
     state = { origDefault, origDescription, modules };
     modules.push(pactl('load-module', 'module-null-sink', `sink_name=${SINK}`,
       'sink_properties=device.description=Choopa-Share'));
-    modules.push(pactl('load-module', 'module-loopback', `source=${SINK}.monitor`, `sink=${origDefault}`,
+    // PULSE_SINK (set by the tests) names the output to use instead of the default
+    modules.push(pactl('load-module', 'module-loopback', `source=${SINK}.monitor`, `sink=${process.env.PULSE_SINK || origDefault}`,
       'latency_msec=30', 'source_dont_move=true', 'sink_dont_move=true'));
     // Chromium hides monitor sources, so expose it as a regular input
     modules.push(pactl('load-module', 'module-remap-source', `master=${SINK}.monitor`, `source_name=${SRC}`,

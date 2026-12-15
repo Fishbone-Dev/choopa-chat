@@ -11,6 +11,10 @@ const check = (name, ok, d = '') => { if (!ok) failed++; console.log(`${ok ? '  
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ELECTRON = require('electron'); // path to the binary
 const MAJOR = require('electron/package.json').version.split('.')[0];
+// A restart goes to APPIMAGE when it's set (it is in a terminal Choopa Chat opened):
+// that would start the installed app instead of the stand-in
+const CLEAN_ENV = { ...process.env };
+for (const k of ['APPIMAGE', 'APPDIR', 'ARGV0', 'OWD', 'PORTABLE_EXECUTABLE_FILE']) delete CLEAN_ENV[k];
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'choopa-boot-'));
 const ud = path.join(root, 'userdata'), codeDir = path.join(ud, 'code'), out = path.join(root, 'out.txt');
@@ -40,7 +44,7 @@ async function makePack(version, electron, js) {
 // Starts the app; returns what ran (a failed code update restarts it, so wait for `lines`)
 async function start(env = {}, lines = 1) {
   fs.rmSync(out, { force: true });
-  const p = spawn(ELECTRON, ['--ozone-platform=x11', appDir], { env: { ...process.env, CHOOPA_TEST_UPDATES: '1', ...env }, stdio: 'ignore' });
+  const p = spawn(ELECTRON, ['--ozone-platform=x11', appDir], { env: { ...CLEAN_ENV, CHOOPA_TEST_UPDATES: '1', ...env }, stdio: 'ignore' });
   await new Promise((r) => p.on('exit', r));
   for (let i = 0; i < 100; i++) {
     const t = fs.existsSync(out) ? fs.readFileSync(out, 'utf8').trim() : '';

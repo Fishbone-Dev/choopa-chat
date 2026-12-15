@@ -22,6 +22,13 @@ if (process.platform === 'linux') {
   app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 }
 
+// Calls: a line that loses packets without being full (Wi-Fi, a faulty link at the
+// provider) shouldn't make the stream back off to a trickle, so the loss-based
+// slowdown only starts at 40% loss. The delay-based one, which catches a line that
+// is really full, stays as it is.
+app.commandLine.appendSwitch('force-fieldtrials',
+  'WebRTC-Bwe-LossBasedBweV2/Enabled:false/WebRTC-BweLossExperiment/Enabled-0.4,0.6,0/');
+
 // Serve the UI from app://choopa/ so fetch() and AudioWorklets work (they don't on file://)
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
