@@ -463,6 +463,7 @@ const Updater = {
   progress: 0,
   async init() {
     this.info = await api().update.info();
+    $('#app-version').textContent = 'version ' + this.info.version;
     if (this.info.failed) logLine(`update to ${this.info.failed} didn't install; still ${this.info.version}`);
     if (this.info.failed) toast(`The update to ${this.info.failed} didn't install. Download it again from the update bar, or ask the host for the installer.`, true);
   },

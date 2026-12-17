@@ -1,6 +1,7 @@
 // Screen share quality: VP9, voice with redundancy, the viewer's share buffer, picture and
-// sound of a share staying together, and (run with LOSS=15 tests/run.sh share-quality)
-// the stream keeping its rate and frame rate on a line that loses packets.
+// sound of a share staying together, two people sharing at once, and on a simulated line
+// (see tests/run.sh): LOSS=15 keeps its rate on a line that loses packets, SQUEEZE=1 comes
+// back after a squeeze, with SLOW / WANDER / COMPETE / JITTER for other kinds of trouble.
 const H = require('./harness');
 const { check, sleep } = H;
 H.setup({ fakeAudioFile: H.SPEECH });
@@ -31,7 +32,9 @@ H.app.whenReady().then(async () => {
       if (on) { g.fillStyle = '#fff'; g.fillRect(440, 160, 400, 400); }
       if (on !== was) { gain.gain.setValueAtTime(on ? 0.5 : 0, ac.currentTime); was = on; }
     }, 16);
-    const v = cv.captureStream(30).getVideoTracks()[0]; v.contentHint = 'detail';
+    // CHOOPA_TEST_SHARE_KIND=text: share as "Text · sharp"
+    S.shareKind = ${JSON.stringify(process.env.CHOOPA_TEST_SHARE_KIND || 'video')};
+    const v = cv.captureStream(30).getVideoTracks()[0]; v.contentHint = shareHint();
     S.screenStream = new MediaStream([v, dst.stream.getAudioTracks()[0]]);
     for (const p of S.peers.values()) if (p.tracksAdded) p.addScreen(S.screenStream);
     sendState(); render();
@@ -50,6 +53,8 @@ H.app.whenReady().then(async () => {
     return { video: v && codec(v.codecId), audio: a, fps: v && v.framesPerSecond, room: pair && Math.round((pair.availableOutgoingBitrate || 0) / 1000) };
   })()`);
   check('The share is sent as VP9', sent.video === 'video/VP9', sent.video);
+  const logged = await H.run(alex, `new Promise((done) => { const was = logLine; logLine = (t) => { was(t); if (/share out:/.test(t)) { logLine = was; done(t); } }; setTimeout(() => { logLine = was; done(''); }, 7000); })`);
+  check('Sharing writes a short status line every few seconds', /room \d+, \d+ kbps \(\d+ resent\), \d+x\d+ \d+ fps/.test(logged), logged.replace(/^.*?: /, ''));
   check('Sound is sent with redundancy', sent.audio.length > 0 && sent.audio.every((c) => c === 'audio/red'), sent.audio.join(', '));
 
   const held = await H.run(sam, `(() => {
@@ -99,6 +104,132 @@ H.app.whenReady().then(async () => {
     console.log(`  with ${LOSS}% of the picture's packets lost: room to send ${sent.room} kbps, sent at ${sent.fps} fps; viewer gets ${got.fps} fps, ${got.freezes} freezes, ${got.lost} packets lost, ${got.nacks} asked again, held ${got.held} ms`);
     check('The sender keeps a real rate despite the loss', sent.room > 1500, `${sent.room} kbps`);
     check('The viewer gets a moving picture', got.fps >= 15, `${got.fps} fps`);
+  }
+
+  // Both share at once, then each stops in turn: the other's share must keep coming.
+  // (Sam's slots for sending can be the same ones that bring Alex's share in.)
+  if (!LOSS && !process.env.CHOOPA_NETCTL && !process.env.JITTER_SLOT) {
+    const framesOf = (w) => H.run(w, `(async () => {
+      const p = [...S.peers.values()][0], screen = p.screenStream(), t = screen && screen.getVideoTracks()[0];
+      if (!t) return -1;
+      const v = [...(await p.pc.getStats()).values()].find((x) => x.type === 'inbound-rtp' && x.trackIdentifier === t.id);
+      return v ? v.framesDecoded : -1;
+    })()`);
+    const moving = async (w) => { const a = await framesOf(w); await sleep(1500); const b = await framesOf(w); return a >= 0 && b > a + 5 ? b - a : 0; };
+    const startSam = `(() => {
+      const cv = document.createElement('canvas'); cv.width = 640; cv.height = 360; const g = cv.getContext('2d');
+      window.samTimer = setInterval(() => { g.fillStyle = 'hsl(' + (Math.random() * 360) + ',60%,40%)'; g.fillRect(Math.random() * 640, Math.random() * 360, 60, 60); }, 33);
+      const v = cv.captureStream(30).getVideoTracks()[0]; v.contentHint = shareHint();
+      S.screenStream = new MediaStream([v]);
+      for (const p of S.peers.values()) if (p.tracksAdded) p.addScreen(S.screenStream);
+      sendState(); render(); return true;
+    })()`;
+    await H.run(sam, startSam);
+    await H.waitFor(alex, `[...S.peers.values()][0].screenStream() != null`, 8000); await sleep(2500);
+    check('With both sharing, each sees the other', (await moving(alex)) > 0 && (await moving(sam)) > 0);
+    await H.run(sam, `stopShare().then(() => true)`); await sleep(2500);
+    check('Sam stops: Sam still sees Alex\'s share', (await moving(sam)) > 0);
+    check('…and Alex no longer gets Sam\'s', await H.run(alex, `[...S.peers.values()][0].screenStream() == null`));
+    await H.run(sam, startSam);
+    await H.waitFor(alex, `[...S.peers.values()][0].screenStream() != null`, 8000); await sleep(2500);
+    check('Sam shares again: Alex sees it', (await moving(alex)) > 0);
+    await H.run(alex, `stopShare().then(() => true)`); await sleep(2500);
+    check('Alex stops: Alex still sees Sam\'s share', (await moving(alex)) > 0);
+    check('…and Sam no longer gets Alex\'s', await H.run(sam, `[...S.peers.values()][0].screenStream() == null`));
+  }
+
+  // SQUEEZE=1: the line is squeezed to 250 kbps for 30 s, then freed. The share has to
+  // come back by itself, at full size and frame rate, within a few seconds.
+  const NETCTL = process.env.CHOOPA_NETCTL, JITTER = process.env.JITTER_SLOT;
+  if (NETCTL || JITTER) {
+    const fs = require('fs');
+    const sample = async () => {
+      const s = await H.run(alex, `(async () => {
+        const p = [...S.peers.values()][0], all = [...(await p.pc.getStats()).values()];
+        const v = all.filter((x) => x.type === 'outbound-rtp' && x.kind === 'video').sort((a, b) => (b.bytesSent || 0) - (a.bytesSent || 0))[0];
+        const pair = all.find((x) => x.type === 'candidate-pair' && x.nominated && x.state === 'succeeded');
+        return { room: pair ? Math.round((pair.availableOutgoingBitrate || 0) / 1000) : 0, fps: Math.round(v.framesPerSecond || 0), h: v.frameHeight || 0, bytes: v.bytesSent, again: v.retransmittedBytesSent || 0, nacks: v.nackCount || 0, wire: pair ? pair.bytesSent : 0 };
+      })()`);
+      const g = await H.run(sam, `(async () => {
+        const p = [...S.peers.values()][0];
+        const v = [...(await p.pc.getStats()).values()].filter((x) => x.type === 'inbound-rtp' && x.kind === 'video').sort((a, b) => (b.bytesReceived || 0) - (a.bytesReceived || 0))[0];
+        return { fps: v ? Math.round(v.framesPerSecond || 0) : 0 };
+      })()`);
+      return { ...s, seen: g.fps };
+    };
+    // Tell the line which RTP payload types are the picture's (those only used for video)
+    const pts = await H.run(alex, `(() => {
+      const pc = [...S.peers.values()][0].pc, sdp = pc.currentLocalDescription.sdp + pc.currentRemoteDescription.sdp;
+      const kind = (k) => new Set(sdp.split(/^m=/m).filter((x) => x.startsWith(k)).flatMap((x) => [...x.matchAll(/^a=rtpmap:(\\d+) /gm)].map((m) => m[1])));
+      const audio = kind('audio');
+      return [...kind('video')].filter((x) => !audio.has(x));
+    })()`);
+    fs.writeFileSync(`${NETCTL}/pts`, pts.join(' '));
+    await sleep(1000);
+    const line = [];
+    let last = await sample(), t = 0;
+    const tick = async (label) => {
+      await sleep(5000); t += 5;
+      const s = await sample();
+      const kbps = Math.round((s.bytes - last.bytes) * 8 / 5000), again = Math.round((s.again - last.again) * 8 / 5000), wire = Math.round((s.wire - last.wire) * 8 / 5000);
+      const nacks = s.nacks - last.nacks;
+      last = s;
+      line.push(`${label}${t}s: room ${s.room}, sent ${kbps} kbps (${again} of it again, ${nacks} asked; ${wire} kbps on the wire) ${s.h}p ${s.fps} fps, seen ${s.seen} fps`);
+      return { ...s, kbps };
+    };
+    await tick('before ');
+    if (!NETCTL) {
+      // JITTER=1 alone: packets arrive unevenly but none are lost. Does the rate hold?
+      const got = [];
+      for (let i = 0; i < 8; i++) got.push(await tick('bursty '));
+      for (const l of line) console.log('    ' + l);
+      const low = Math.min(...got.map((x) => x.room));
+      check('Uneven arrival alone doesn\'t make the share back off', low > 2000, `lowest room ${low} kbps`);
+      check('…and the picture keeps moving', got.every((x) => x.seen >= 20), got.map((x) => x.seen).join(' '));
+      return H.finish();
+    }
+    if (process.env.SLOW) {
+      fs.writeFileSync(`${NETCTL}/slow`, '');
+      const got = [];
+      for (let i = 0; i < 4; i++) got.push(await tick('slowed '));
+      for (const l of line) console.log('    ' + l);
+      const end = got[got.length - 1].room;
+      check('A line that fills up without losing anything still slows the share down', end < 1500, got.map((x) => x.room).join(' ') + ' kbps');
+      return H.finish();
+    }
+    if (process.env.WANDER) {
+      // The delay drifts like a busy line's queue, but nothing is lost and there's plenty of room
+      fs.writeFileSync(`${NETCTL}/wander`, '');
+      const got = [];
+      for (let i = 0; i < 8; i++) got.push(await tick('drifting '));
+      for (const l of line) console.log('    ' + l);
+      check('A drifting delay doesn\'t make the share back off', Math.min(...got.map((x) => x.room)) > 2500, got.map((x) => x.room).join(' ') + ' kbps');
+      check('…and the picture keeps moving at full size', got.every((x) => x.seen >= 20 && x.h >= 700), got.map((x) => `${x.h}p${x.seen}`).join(' '));
+      return H.finish();
+    }
+    if (process.env.COMPETE) {
+      // A download shares an 8 Mbps line with the call for 30 s
+      fs.writeFileSync(`${NETCTL}/compete`, '');
+      const during = [];
+      for (let i = 0; i < 6; i++) during.push(await tick('download '));
+      const after = [];
+      for (let i = 0; i < 6; i++) after.push(await tick('done '));
+      for (const l of line) console.log('    ' + l);
+      const avg = during.reduce((n, x) => n + x.seen, 0) / during.length;
+      check('A download on the line leaves the share a moving picture', avg >= 15, during.map((x) => x.seen).join(' ') + ' fps');
+      check('…and a real rate', Math.min(...during.map((x) => x.kbps)) > 1000, during.map((x) => x.kbps).join(' ') + ' kbps');
+      return H.finish();
+    }
+    fs.writeFileSync(`${NETCTL}/squeeze`, '');
+    for (let i = 0; i < 6; i++) await tick('squeezed ');
+    fs.writeFileSync(`${NETCTL}/free`, '');
+    const after = [];
+    for (let i = 0; i < 12; i++) after.push(await tick('freed '));
+    for (const l of line) console.log('    ' + l);
+    const end = after[after.length - 1], back = after.findIndex((s) => s.room > 1500 && s.seen >= 20);
+    check('After a squeeze the share comes back by itself', back >= 0, back >= 0 ? `within ${(back + 1) * 5} s` : 'not within 60 s');
+    check('…to a moving picture at a real rate', end.seen >= 20 && end.kbps > 1000, `${end.seen} fps, ${end.kbps} kbps`);
+    check('…at full size again', end.h >= 700, `${end.h}p`);
   }
   H.finish();
 });

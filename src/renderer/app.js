@@ -35,10 +35,10 @@ const fmtTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', m
 const stateIcon = (u) => (u.deafened ? I.headOff : u.muted ? I.micOff : '');
 
 const QUALITY = {
-  '720p30':  { w: 1280, h: 720,  fps: 30, bitrate: 2_500_000, hint: 'detail' },
-  '1080p30': { w: 1920, h: 1080, fps: 30, bitrate: 4_500_000, hint: 'detail' },
-  '1080p60': { w: 1920, h: 1080, fps: 60, bitrate: 8_000_000, hint: 'motion' },
-  '1440p60': { w: 2560, h: 1440, fps: 60, bitrate: 12_000_000, hint: 'motion' },
+  '720p30':  { w: 1280, h: 720,  fps: 30, bitrate: 2_500_000 },
+  '1080p30': { w: 1920, h: 1080, fps: 30, bitrate: 4_500_000 },
+  '1080p60': { w: 1920, h: 1080, fps: 60, bitrate: 8_000_000 },
+  '1440p60': { w: 2560, h: 1440, fps: 60, bitrate: 12_000_000 },
 };
 
 // ---------------------------------------------------------------- icons
@@ -103,6 +103,7 @@ const S = {
   micStream: null,
   screenStream: null,
   screenQuality: '1080p30',
+  shareKind: 'video',
   muted: false,
   deafened: false,
   wasMutedBeforeDeafen: false,
@@ -155,6 +156,37 @@ function myState() {
 function sendState(to) { const d = { k: 'state', s: myState() }; to ? sendTo(to, d) : broadcast(d); }
 
 // ---------------------------------------------------------------- peers
+// Screen video starts at this rate. Left alone, Chromium starts near 300 kbps and picks
+// a tiny picture size first.
+const SHARE_START_KBPS = 3000;
+function withShareStart(sdp) {
+  const lines = sdp.split('\r\n'), video = new Set(), fmtp = new Set();
+  let inVideo = false;
+  for (const l of lines) {
+    if (l.startsWith('m=')) inVideo = l.startsWith('m=video');
+    const r = inVideo && l.match(/^a=rtpmap:(\d+) (VP8|VP9|AV1|H264)\//);
+    if (r) video.add(r[1]);
+    const f = l.match(/^a=fmtp:(\d+) /);
+    if (f) fmtp.add(f[1]);
+  }
+  const extra = `x-google-start-bitrate=${SHARE_START_KBPS}`;
+  const out = [];
+  inVideo = false;
+  for (const l of lines) {
+    if (l.startsWith('m=')) inVideo = l.startsWith('m=video');
+    const f = inVideo && l.match(/^a=fmtp:(\d+) /);
+    if (f && video.has(f[1]) && !l.includes('x-google-start-bitrate')) { out.push(`${l};${extra}`); continue; }
+    out.push(l);
+    const r = inVideo && l.match(/^a=rtpmap:(\d+) /);
+    if (r && video.has(r[1]) && !fmtp.has(r[1])) out.push(`a=fmtp:${r[1]} ${extra}`);
+  }
+  return out.join('\r\n');
+}
+
+// "Video" keeps the frame rate and softens the picture when the line is tight (films,
+// games); "Text" keeps every frame sharp and skips frames instead (code, documents)
+const shareHint = () => (S.shareKind === 'text' ? 'detail' : 'motion');
+
 // A viewer holds screen shares this long before showing them, so packets lost on the
 // way can be sent again in time instead of the picture stuttering. Voice isn't held.
 const SHARE_BUFFER_MS = 300;
@@ -261,7 +293,7 @@ class Peer {
         const collision = d.type === 'offer' && (this.makingOffer || pc.signalingState !== 'stable');
         this.ignoreOffer = !this.polite && collision;
         if (this.ignoreOffer) return;
-        await pc.setRemoteDescription(d);
+        await pc.setRemoteDescription({ type: d.type, sdp: withShareStart(d.sdp) });
         // Answering their first offer: add our mic/screen now, so they ride in
         // the answer (they reuse the transceivers the offer created).
         if (d.type === 'offer' && !this.tracksAdded) this.addLocalTracks();
@@ -290,8 +322,63 @@ class Peer {
     }
   }
   removeScreen() {
+    // (only stop sending: the same slot can be bringing the other person's share in)
     for (const s of this.screenSenders) { try { this.pc.removeTrack(s); } catch {} }
     this.screenSenders = [];
+  }
+  // Every 2 s while sharing: probe for room, and get the picture back to full size
+  async tuneShare() {
+    const s = this.screenSenders.find((x) => x.track && x.track.kind === 'video');
+    if (!s) return;
+    const all = [...(await s.getStats()).values()], now = Date.now();
+    this.probe(s, all, now);
+    if (shareHint() === 'motion') await this.growBack(s, all, now);
+  }
+  // After a tight spell Chromium shrinks the shared picture and then never makes it
+  // bigger again, even once there's room (it waits for an adaptation that never comes).
+  // Switching the degradation preference away and back makes it look again. Only when
+  // the picture has been small for 10 s, the rate has doubled since and is enough for a
+  // full picture again; at most every 30 s.
+  async growBack(s, all, now) {
+    const full = s.track.getSettings().width || 0;
+    const st = all.find((x) => x.type === 'outbound-rtp');
+    if (!st || !full || !st.frameWidth) return;
+    const rate = st.targetBitrate || 0;
+    if (st.frameWidth >= full * 0.9) { this.small = null; return; }
+    if (!this.small || this.small.w !== st.frameWidth) { this.small = { w: st.frameWidth, since: now, low: rate }; return; }
+    this.small.low = Math.min(this.small.low, rate);
+    if (now - this.small.since < 10000 || rate < this.small.low * 2 || rate < QUALITY[S.screenQuality].bitrate * 0.4 || now - (this.grewAt || 0) < 30000) return;
+    this.grewAt = now; this.small = null;
+    logLine(`peer ${this.id}: share picture stuck at ${st.frameWidth}/${full} wide with ${Math.round(rate / 1000)} kbps, asking for full size again`);
+    try {
+      const p = s.getParameters(); p.degradationPreference = 'maintain-resolution'; await s.setParameters(p);
+      const q = s.getParameters(); q.degradationPreference = 'maintain-framerate'; await s.setParameters(q);
+    } catch (e) { console.warn('grow back', e); }
+  }
+  // Coming back from a tight spell, Chromium raises its estimate about 8% a second:
+  // nearly a minute from a few hundred kbps to a full picture. A change of the sender's
+  // top rate makes it send a short test burst and jump up if that gets through, so
+  // while the estimate is short of what the share wants and nothing is being lost,
+  // nudge the top rate every 4 s. A sharp share that sends little needs this too: its
+  // estimate can't grow past what it sends. When a burst doesn't raise the estimate
+  // (the line really is that slow), the next one waits twice as long, up to 16 s.
+  probe(s, all, now) {
+    const q = QUALITY[S.screenQuality];
+    const pair = all.find((x) => x.type === 'candidate-pair' && x.nominated && x.state === 'succeeded');
+    const back = all.find((x) => x.type === 'remote-inbound-rtp');
+    const room = pair && pair.availableOutgoingBitrate;
+    if (!room) return;
+    if (room > q.bitrate * 0.8) { this.probedAt = 0; this.probeEvery = 4000; return; }
+    if ((back && back.fractionLost > 0.05) || now - (this.probedAt || 0) < (this.probeEvery || 4000)) return;
+    this.probeEvery = this.probedAt && room < this.probeRoom * 1.2 ? Math.min(16000, this.probeEvery * 2) : 4000;
+    this.probedAt = now; this.probeRoom = room;
+    this.probeFlip = !this.probeFlip;
+    try {
+      const p = s.getParameters();
+      if (!p.encodings || !p.encodings.length) return;
+      p.encodings[0].maxBitrate = q.bitrate + (this.probeFlip ? 1000 : 0);
+      s.setParameters(p).catch(() => {});
+    } catch {}
   }
   async applyScreenParams() {
     const q = QUALITY[S.screenQuality];
@@ -302,9 +389,9 @@ class Peer {
         if (!p.encodings || !p.encodings.length) continue;
         p.encodings[0].maxBitrate = q.bitrate;
         p.encodings[0].maxFramerate = q.fps;
-        // 'balanced' even on the sharp presets: with 'maintain-resolution', busy scenes
+        // 'balanced' even for sharp shares: with 'maintain-resolution', busy scenes
         // (fireworks, fast games) drop to a few frames per second instead of blurring briefly.
-        p.degradationPreference = q.hint === 'motion' ? 'maintain-framerate' : 'balanced';
+        p.degradationPreference = shareHint() === 'motion' ? 'maintain-framerate' : 'balanced';
         await s.setParameters(p);
       } catch (e) { /* not negotiated yet; retried on next stable */ }
     }
@@ -611,6 +698,7 @@ async function openPicker() {
   pickerSel = null;
   $('#btn-share-go').disabled = true;
   $('#share-quality').value = S.screenQuality;
+  $('#share-kind').value = S.shareKind;
   modal.classList.remove('hidden');
   if (S.env.platform === 'linux') pickShareApp(modal);
   const box = $('#sources');
@@ -683,6 +771,8 @@ async function startShare(sourceId) {
   const wantAudio = linux ? !!shareApp : $('#share-audio').checked;
   S.screenQuality = $('#share-quality').value;
   store.set('quality', S.screenQuality);
+  S.shareKind = $('#share-kind').value;
+  store.set('shareKind', S.shareKind);
   const q = QUALITY[S.screenQuality];
   const win = S.env.platform === 'win32';
   let linuxAudioTrack = null;
@@ -705,7 +795,7 @@ async function startShare(sourceId) {
       return;
     }
     const video = disp.getVideoTracks()[0];
-    video.contentHint = q.hint;
+    video.contentHint = shareHint();
     try { await video.applyConstraints({ width: { max: q.w }, height: { max: q.h }, frameRate: { max: q.fps } }); } catch {}
 
     const tracks = [video];
@@ -719,7 +809,7 @@ async function startShare(sourceId) {
     }
     if (linuxAudioTrack) tracks.push(linuxAudioTrack);
 
-    logLine(`sharing a screen: ${S.screenQuality}, sound ${linuxAudioTrack ? (shareApp === '*' ? 'everything' : 'one app') : winAudio ? 'windows' : 'none'}`);
+    logLine(`sharing a screen: ${S.screenQuality} ${S.shareKind}, sound ${linuxAudioTrack ? (shareApp === '*' ? 'everything' : 'one app') : winAudio ? 'windows' : 'none'}`);
     S.screenStream = new MediaStream(tracks);
     video.onended = () => stopShare();
     for (const p of S.peers.values()) if (p.tracksAdded) p.addScreen(S.screenStream);
@@ -1293,6 +1383,43 @@ async function callStats(p, pathOnly) {
   logLine(`peer ${p.id}: ${path}; ${parts.join('; ')}`);
 }
 setInterval(() => { if (S.call) for (const p of S.peers.values()) if (p.conn === 'connected') callStats(p); }, 30000);
+setInterval(() => { if (S.call && S.screenStream) for (const p of S.peers.values()) if (p.conn === 'connected') p.tuneShare().catch(() => {}); }, 2000);
+
+// While a screen is shared, one short line every 5 s per person on how it's going
+// (callStats covers the rest every 30 s)
+async function shareStats(p) {
+  const last = p.shareLast || {}, now = Date.now();
+  const secs = last.at ? (now - last.at) / 1000 : 0, kbps = (b, a) => Math.round((b - a) * 8 / secs / 1000);
+  const parts = [], next = { at: now };
+  // (stats of this share's own sender and receiver: a stopped share's slot stays around)
+  const sender = S.screenStream && p.screenSenders.find((x) => x.track && x.track.kind === 'video');
+  const all = sender ? [...(await sender.getStats()).values()] : [];
+  const out = all.find((x) => x.type === 'outbound-rtp');
+  if (out) {
+    const pair = all.find((x) => x.type === 'candidate-pair' && x.nominated && x.state === 'succeeded');
+    const back = all.find((x) => x.type === 'remote-inbound-rtp' && x.kind === 'video');
+    next.out = out.bytesSent; next.again = out.retransmittedBytesSent || 0;
+    if (last.out != null) parts.push(`share out: room ${pair ? Math.round((pair.availableOutgoingBitrate || 0) / 1000) : '?'}, ${kbps(next.out, last.out)} kbps (${kbps(next.again, last.again)} resent), ` +
+      `${out.frameWidth || 0}x${out.frameHeight || 0} ${Math.round(out.framesPerSecond || 0)} fps, ` +
+      `ping ${pair && pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : '?'} ms, loss ${back ? (100 * (back.fractionLost || 0)).toFixed(1) : '?'}%, ` +
+      `limited by ${out.qualityLimitationReason || '?'}`);
+  }
+  const screen = p.screenStream(), track = screen && screen.getVideoTracks()[0];
+  const receiver = track && p.pc.getReceivers().find((r) => r.track === track);
+  const inn = receiver && [...(await receiver.getStats()).values()].find((x) => x.type === 'inbound-rtp');
+  if (inn) {
+    next.in = inn.bytesReceived; next.lost = inn.packetsLost || 0; next.got = inn.packetsReceived || 0; next.freezes = inn.freezeCount || 0;
+    const lost = next.lost - last.lost, got = next.got - last.got;
+    if (last.in != null) parts.push(`share in: ${kbps(next.in, last.in)} kbps, ${inn.frameWidth || 0}x${inn.frameHeight || 0} ${Math.round(inn.framesPerSecond || 0)} fps, ` +
+      `lost ${got + lost > 0 ? (100 * lost / (got + lost)).toFixed(1) : '0.0'}%, ${next.freezes - last.freezes} freezes`);
+  }
+  p.shareLast = next;
+  if (parts.length) logLine(`peer ${p.id}: ${parts.join('; ')}`);
+}
+setInterval(() => {
+  if (!S.call) return;
+  for (const p of S.peers.values()) if (p.conn === 'connected' && (S.screenStream || p.screenStream())) shareStats(p).catch(() => {}); else p.shareLast = null;
+}, 5000);
 
 // What the mic and speakers are set to, when joining a call and when devices change
 async function logAudioSetup(why) {
@@ -1371,6 +1498,7 @@ function api() { return window.choopa; }
 
 function wireCall() {
   S.screenQuality = store.get('quality', '1080p30');
+  S.shareKind = store.get('shareKind', 'video');
   S.avatar = validAvatar(store.get('avatar', null));
   for (const b of $$('.avatar-pick, .avatar-pick-btn')) b.onclick = pickAvatar;
   for (const b of $$('.avatar-remove')) b.onclick = () => setMyAvatar(null);

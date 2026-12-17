@@ -193,6 +193,10 @@
     <div class="modal-foot">
       <label class="switch" id="share-audio-row"><input id="share-audio" type="checkbox" checked><i></i> Share audio</label>
       <label class="share-app hidden" id="share-app-row">Sound <select id="share-app" title="Which sound the others hear"></select></label>
+      <select id="share-kind" title="Video keeps it smooth and softens the picture when the line is tight. Text keeps every frame sharp and may skip frames.">
+        <option value="video">Video · smooth</option>
+        <option value="text">Text · sharp</option>
+      </select>
       <select id="share-quality">
         <option value="720p30">720p · 30fps</option>
         <option value="1080p30">1080p · 30fps</option>
@@ -250,7 +254,7 @@
       <small class="hint2">Anything quieter than the line isn't sent. Talk normally and drag it just under the green bar. All the way left turns it off. (The meter moves while you're in a call.)</small>
     </div>
     <label class="switch"><input id="set-agc" type="checkbox" checked><i></i> Automatic gain (levels your volume)</label>
-    <div class="set-group-title">App</div>
+    <div class="set-group-title">App <span id="app-version" class="app-version"></span></div>
     <label class="switch"><input id="set-sounds" type="checkbox" checked><i></i> Join, leave and message sounds</label>
     <label class="switch"><input id="set-tray" type="checkbox" checked><i></i> Keep running in the tray when the window is closed</label>
     <label class="switch"><input id="set-autostart" type="checkbox"><i></i> Start with my computer</label>

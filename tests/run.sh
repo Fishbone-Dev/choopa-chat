@@ -5,6 +5,7 @@
 #   tests/run.sh linux-audio  not in the default run: it switches your real
 #                             default audio output for about a second
 #   LOSS=15 tests/run.sh share-quality   on a line that loses 15% of packets
+#   SQUEEZE=1 tests/run.sh share-quality on a line that is squeezed for a while
 #
 # The tests stay out of your way:
 # - windows open on an invisible screen (a headless KWin with its own Xwayland),
@@ -21,14 +22,43 @@ unset APPIMAGE APPDIR ARGV0 OWD PORTABLE_EXECUTABLE_FILE
 # LOSS=15 tests/run.sh share-quality: the test app runs in a private network (no root
 # needed) with 25 ms each way, where that percentage of the big packets (the picture)
 # is lost; small ones (sound, the receiver's reports) get through, like a line that
-# only loses packets in one direction
+# only loses packets in one direction.
+# JITTER=1 holds the picture's packets back in bursts (5-30 ms), like Wi-Fi or a cable
+# modem: nothing is lost, but they arrive unevenly.
+# SQUEEZE=1 also lets the test squeeze the picture's packets down to 250 kbps and free
+# them again (it creates the files "squeeze" and "free" in $CHOOPA_NETCTL).
+# WANDER=1 (with SQUEEZE=1) lets the picture's delay drift between 20 and 55 ms for 45 s.
+# SLOW=1 (with SQUEEZE=1) slows the picture's packets to 1 Mbps without losing any: they
+# queue up, so only the growing delay shows the line is full.
+# COMPETE=1 (with SQUEEZE=1) limits the line to 8 Mbps and runs a 30 s download on it.
 lossy() {
   unshare -rn sh -c 'ip link set lo up && ip link add t0 type dummy && ip addr add 10.77.0.1/24 dev t0 && ip link set t0 up &&
     tc qdisc add dev lo root handle 1: prio &&
-    tc qdisc add dev lo parent 1:1 netem delay 25ms loss "$1"% &&
+    tc qdisc add dev lo parent 1:1 netem delay 25ms loss "$1"% $JITTER_SLOT &&
     tc qdisc add dev lo parent 1:2 netem delay 25ms && tc qdisc add dev lo parent 1:3 netem delay 25ms &&
-    tc filter add dev lo parent 1: protocol ip prio 1 u32 match u16 0x0400 0xfc00 at 2 flowid 1:1 &&
-    u=$2 g=$3 && shift 3 && exec unshare -U --map-user="$u" --map-group="$g" "$@"' sh "$LOSS" "$(id -u)" "$(id -g)" "$@"
+    tc filter add dev lo parent 1: protocol ip prio 1 u32 match u16 0x0400 0xfc00 at 2 flowid 1:1 || exit 1
+    if [ -n "$CHOOPA_NETCTL" ]; then ip link set lo mtu 1500; (
+      while [ -d "$CHOOPA_NETCTL" ]; do
+        # the test names the RTP payload types of the picture: from then on all of its
+        # packets, small ones too, take its queue (a full line keeps them in order)
+        if [ -f "$CHOOPA_NETCTL/pts" ] && [ ! -e "$CHOOPA_NETCTL/.pts" ]; then
+          for pt in $(cat "$CHOOPA_NETCTL/pts"); do
+            tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip protocol 17 0xff match u8 0x80 0xc0 at 28 match u8 "$pt" 0x7f at 29 flowid 1:1
+          done; touch "$CHOOPA_NETCTL/.pts"; fi
+        if [ -f "$CHOOPA_NETCTL/squeeze" ] && [ ! -e "$CHOOPA_NETCTL/.squeezed" ]; then
+          tc qdisc change dev lo parent 1:1 netem delay 25ms loss "$1"% $JITTER_SLOT rate 250kbit limit 60; touch "$CHOOPA_NETCTL/.squeezed"; fi
+        if [ -f "$CHOOPA_NETCTL/free" ] && [ ! -e "$CHOOPA_NETCTL/.freed" ]; then
+          tc qdisc change dev lo parent 1:1 netem delay 25ms loss "$1"% $JITTER_SLOT rate 10gbit; touch "$CHOOPA_NETCTL/.freed"; fi
+        if [ -f "$CHOOPA_NETCTL/slow" ] && [ ! -e "$CHOOPA_NETCTL/.slowed" ]; then
+          tc qdisc change dev lo parent 1:1 netem delay 25ms loss "$1"% rate 1mbit limit 100000; touch "$CHOOPA_NETCTL/.slowed"; fi
+        if [ -f "$CHOOPA_NETCTL/compete" ] && [ ! -e "$CHOOPA_NETCTL/.competing" ]; then
+          tc qdisc change dev lo parent 1:1 netem delay 25ms loss "$1"% rate 8mbit limit 200; touch "$CHOOPA_NETCTL/.competing"
+          python3 tests/blast.py 30 & fi
+        if [ -f "$CHOOPA_NETCTL/wander" ] && [ ! -e "$CHOOPA_NETCTL/.wandering" ]; then
+          touch "$CHOOPA_NETCTL/.wandering"; python3 tests/wander.py "$1" 45 & fi
+        sleep 0.2
+      done ) </dev/null >/dev/null 2>&1 & fi
+    u=$2 g=$3 && shift 3 && exec unshare -U --map-user="$u" --map-group="$g" "$@"' sh "${LOSS:-0}" "$(id -u)" "$(id -g)" "$@"
 }
 
 # ---- inside the hidden session: run the tests, write to the log the outer half shows
@@ -46,9 +76,13 @@ run_one() {
   local n="$1" i="$2" f="tests/$1.test.js"
   if grep -q "require('./harness')" "$f"; then
     SECONDS=0
-    ${LOSS:+lossy} env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 PULSE_SINK="${PULSE_SINK:-}" CHOOPA_TEST_PORT=$((48000 + i * 100)) \
+    local netctl="" wrap=""
+    [ -n "${LOSS:-}${SQUEEZE:-}${JITTER:-}" ] && wrap=lossy
+    [ -n "${SQUEEZE:-}" ] && netctl=$(mktemp -d -t choopa-net.XXXXXX)
+    JITTER_SLOT="${JITTER:+slot 5ms 30ms}" CHOOPA_NETCTL="$netctl" $wrap env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 PULSE_SINK="${PULSE_SINK:-}" CHOOPA_TEST_PORT=$((48000 + i * 100)) \
       ${LOSS:+CHOOPA_TEST_LOSS=$LOSS} timeout 300 "$ELECTRON" --ozone-platform=x11 "$f" 2>&1 | grep -vE "^\[[0-9]+:[0-9]+/|^\s*$|Fontconfig|libva|radv is not" || true
     local st=${PIPESTATUS[0]}
+    if [ -n "$netctl" ]; then rm -rf "$netctl"; fi
     echo "   (${SECONDS}s)"
     return $st
   else
