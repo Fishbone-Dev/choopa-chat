@@ -12,6 +12,7 @@ const { execFileSync, execFile, spawn } = require('child_process');
 
 const SINK = 'choopa_share';
 const SRC = 'choopa_share_src';
+const CAPTURE_GAIN = 0.25; // -12 dB, see setup()
 let state = null; // { origDefault, origDescription, modules: [], app, moved: Map(stream -> its own sink), watcher }
 
 function pactl(...args) {
@@ -113,9 +114,11 @@ function setup() {
     modules.push(pactl('load-module', 'module-remap-source', `master=${SINK}.monitor`, `source_name=${SRC}`,
       'source_properties=device.description=Choopa-Share-Audio'));
     // Films often peak above full scale and Chromium clips the capture hard. Capture
-    // 12 dB lower; the app brings it back up through a limiter.
-    try { pactl('set-source-volume', SRC, '0.25'); } catch {}
-    return { ok: true, realOutputLabel: origDescription, captureLabel: 'Choopa-Share-Audio' };
+    // 12 dB lower; the app multiplies by 4 again, so the level is the app's own, and
+    // holds down only what would still go past full scale (peak-worklet.js).
+    let captureGain = 1;
+    try { pactl('set-source-volume', SRC, String(CAPTURE_GAIN)); captureGain = CAPTURE_GAIN; } catch {}
+    return { ok: true, realOutputLabel: origDescription, captureLabel: 'Choopa-Share-Audio', captureGain };
   } catch (e) {
     teardown();
     return { ok: false, error: String(e.message || e) };

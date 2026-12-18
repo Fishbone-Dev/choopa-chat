@@ -18,13 +18,27 @@ H.app.whenReady().then(async () => {
   const connected = `[...S.peers.values()].some((p) => p.pc.connectionState === 'connected')`;
   check('The call connects', await H.waitFor(sam, connected, 30000) && await H.waitFor(alex, connected, 10000));
 
+  // Linux shares go through peak-worklet.js (captured 12 dB low, made up x4): it loads,
+  // keeps both sides, and gives back the app's own level
+  const peak = await H.run(alex, `(async () => {
+    const oc = new OfflineAudioContext(2, 24000, 48000);
+    await oc.audioWorklet.addModule('peak-worklet.js');
+    const node = new AudioWorkletNode(oc, 'choopa-peak', { channelCount: 2, channelCountMode: 'explicit', outputChannelCount: [2], processorOptions: { gain: 4 } });
+    const lr = oc.createChannelMerger(2), o = oc.createOscillator(), g = oc.createGain();
+    g.gain.value = 0.1; o.connect(g); g.connect(lr, 0, 0); lr.connect(node); node.connect(oc.destination); o.start();
+    const buf = await oc.startRendering(), top = (ch) => Math.max(...buf.getChannelData(ch).map(Math.abs));
+    return { left: top(0), right: top(1) };
+  })()`);
+  check('Linux share sound comes out at the app\'s own level, in stereo', Math.abs(peak.left - 0.4) < 0.01 && peak.right === 0, `left ${peak.left.toFixed(3)}, right ${peak.right}`);
+
   // Alex shares a test picture: busy noise (so it needs a real bitrate) with a white
-  // flash every 2 s, and a beep at the same moment as each flash
+  // flash every 2 s, and a beep at the same moment as each flash (on the left only)
   await H.run(alex, `(() => {
     const cv = document.createElement('canvas'); cv.width = 1280; cv.height = 720;
     const g = cv.getContext('2d');
     const ac = new AudioContext(), osc = ac.createOscillator(), gain = ac.createGain(), dst = ac.createMediaStreamDestination();
-    osc.frequency.value = 1000; gain.gain.value = 0; osc.connect(gain); gain.connect(dst); osc.start();
+    const lr = ac.createChannelMerger(2);
+    osc.frequency.value = 1000; gain.gain.value = 0; osc.connect(gain); gain.connect(lr, 0, 0); lr.connect(dst); osc.start();
     const t0 = performance.now(); let was = false;
     setInterval(() => {
       const on = (performance.now() - t0) % 2000 < 250;
@@ -50,9 +64,14 @@ H.app.whenReady().then(async () => {
     const sdp = p.pc.currentRemoteDescription.sdp, red = (sdp.match(/a=rtpmap:(\\d+) red\\//) || [])[1];
     const a = [...sdp.matchAll(/^m=audio \\S+ \\S+ (\\d+)/gm)].map((m) => m[1] === red ? 'audio/red' : 'payload ' + m[1]);
     const pair = all.find((x) => x.type === 'candidate-pair' && x.nominated && x.state === 'succeeded');
-    return { video: v && codec(v.codecId), audio: a, fps: v && v.framesPerSecond, room: pair && Math.round((pair.availableOutgoingBitrate || 0) / 1000) };
+    // What Opus is told to aim for, for the voice and for the share's sound
+    const tr = p.pc.getTransceivers(), midOf = (t) => (tr.find((x) => t && x.sender.track === t) || {}).mid;
+    const aim = (t) => { const o = all.find((x) => x.type === 'outbound-rtp' && x.kind === 'audio' && x.mid === midOf(t)); return o && o.targetBitrate; };
+    const rate = { voice: aim(S.micStream && S.micStream.getAudioTracks()[0]), share: aim(S.screenStream.getAudioTracks()[0]) };
+    return { video: v && codec(v.codecId), audio: a, rate, fps: v && v.framesPerSecond, room: pair && Math.round((pair.availableOutgoingBitrate || 0) / 1000) };
   })()`);
   check('The share is sent as VP9', sent.video === 'video/VP9', sent.video);
+  check('The share\'s sound is sent as stereo music at 128 kbps, the voice as before (32)', sent.rate.share === 128000 && sent.rate.voice === 32000, JSON.stringify(sent.rate));
   const logged = await H.run(alex, `new Promise((done) => { const was = logLine; logLine = (t) => { was(t); if (/share out:/.test(t)) { logLine = was; done(t); } }; setTimeout(() => { logLine = was; done(''); }, 7000); })`);
   check('Sharing writes a short status line every few seconds', /room \d+, \d+ kbps \(\d+ resent\), \d+x\d+ \d+ fps/.test(logged), logged.replace(/^.*?: /, ''));
   check('Sound is sent with redundancy', sent.audio.length > 0 && sent.audio.every((c) => c === 'audio/red'), sent.audio.join(', '));
@@ -94,6 +113,20 @@ H.app.whenReady().then(async () => {
   })`);
   check('Picture and sound of the share stay together', sync.flashes >= 3 && sync.beeps >= 3 && Math.abs(sync.offset) <= 100,
     `${sync.flashes} flashes, ${sync.beeps} beeps, sound ${sync.offset} ms ${sync.offset >= 0 ? 'after' : 'before'} picture`);
+
+  // The beep is on the left only: so it must arrive (WebRTC would fold it into both sides)
+  const sides = await H.run(sam, `new Promise((done) => {
+    const p = [...S.peers.values()][0], a = p.audio.get(p.screenStream().id);
+    const sp = actx.createChannelSplitter(2), l = actx.createAnalyser(), r = actx.createAnalyser();
+    a.gain.connect(sp); sp.connect(l, 0); sp.connect(r, 1);
+    const bl = new Float32Array(l.fftSize), br = new Float32Array(r.fftSize); let pl = 0, pr = 0;
+    const t = setInterval(() => {
+      l.getFloatTimeDomainData(bl); r.getFloatTimeDomainData(br);
+      for (const v of bl) pl = Math.max(pl, Math.abs(v)); for (const v of br) pr = Math.max(pr, Math.abs(v));
+    }, 10);
+    setTimeout(() => { clearInterval(t); a.gain.disconnect(sp); done({ left: pl, right: pr }); }, 4500);
+  })`);
+  check('The share\'s sound arrives in stereo', sides.left > 0.2 && sides.right < sides.left * 0.2, `loudest left ${sides.left.toFixed(2)}, right ${sides.right.toFixed(2)}`);
 
   if (LOSS) {
     const got = await H.run(sam, `(async () => {

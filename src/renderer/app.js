@@ -183,6 +183,30 @@ function withShareStart(sdp) {
   return out.join('\r\n');
 }
 
+// A share's sound goes out as stereo music at SHARE_AUDIO_KBPS. Left alone, WebRTC sends
+// every sound as mono speech (Opus in its "VoIP" mode at 32 kbps), which is fine for
+// voices and flattens films and music. The sending side reads this from the other
+// side's description, so it's set there, on arrival. The first sound line of a
+// connection is always the voice (each side's mic goes in first); it stays as it was.
+// Every later one carries a share's sound. Arriving sound is decoded in stereo (main.js).
+const SHARE_AUDIO_KBPS = 128;
+function withShareAudio(sdp) {
+  const parts = sdp.split(/\r\n(?=m=)/);
+  let audio = 0;
+  return parts.map((sec) => {
+    if (!sec.startsWith('m=audio') || ++audio === 1) return sec;
+    const pt = (sec.match(/^a=rtpmap:(\d+) opus\/48000\/2\r?$/im) || [])[1];
+    if (!pt) return sec;
+    const set = { stereo: '1', 'sprop-stereo': '1', maxaveragebitrate: String(SHARE_AUDIO_KBPS * 1000) };
+    const fmtp = new RegExp(`^a=fmtp:${pt} (.*)$`, 'm');
+    if (!fmtp.test(sec)) return sec.replace(new RegExp(`^(a=rtpmap:${pt} .*)$`, 'm'), `$1\r\na=fmtp:${pt} ${Object.entries(set).map(([k, v]) => `${k}=${v}`).join(';')}`);
+    return sec.replace(fmtp, (_l, params) => {
+      const kv = params.split(';').filter((x) => x && !(x.split('=')[0].trim() in set));
+      return `a=fmtp:${pt} ${[...kv, ...Object.entries(set).map(([k, v]) => `${k}=${v}`)].join(';')}`;
+    });
+  }).join('\r\n');
+}
+
 // "Video" keeps the frame rate and softens the picture when the line is tight (films,
 // games); "Text" keeps every frame sharp and skips frames instead (code, documents)
 const shareHint = () => (S.shareKind === 'text' ? 'detail' : 'motion');
@@ -293,7 +317,7 @@ class Peer {
         const collision = d.type === 'offer' && (this.makingOffer || pc.signalingState !== 'stable');
         this.ignoreOffer = !this.polite && collision;
         if (this.ignoreOffer) return;
-        await pc.setRemoteDescription({ type: d.type, sdp: withShareStart(d.sdp) });
+        await pc.setRemoteDescription({ type: d.type, sdp: withShareAudio(withShareStart(d.sdp)) });
         // Answering their first offer: add our mic/screen now, so they ride in
         // the answer (they reuse the transceivers the offer created).
         if (d.type === 'offer' && !this.tracksAdded) this.addLocalTracks();
@@ -781,12 +805,24 @@ async function startShare(sourceId) {
     // Linux: set up echo-free system-audio capture via PipeWire before grabbing the screen
     if (wantAudio && linux) linuxAudioTrack = await startLinuxAudio(shareApp === '*' ? null : shareApp);
 
-    await api().selectShare({ sourceId, audio: wantAudio && win });
-    const disp = await navigator.mediaDevices.getDisplayMedia({
+    // Windows sound comes as it plays: Chromium would otherwise treat it like a mic
+    // (echo cancelling, noise suppression and auto gain on films and music)
+    const grab = () => navigator.mediaDevices.getDisplayMedia({
       video: { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps } },
-      audio: wantAudio && win ? { restrictOwnAudio: true, suppressLocalAudioPlayback: false } : false,
+      audio: wantAudio && win ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true, suppressLocalAudioPlayback: false } : false,
       systemAudio: 'include',
     });
+    await api().selectShare({ sourceId, audio: wantAudio && win });
+    let disp;
+    try { disp = await grab(); }
+    catch (e) {
+      // A window's own program couldn't be captured: share all sound but the call instead
+      const mode = wantAudio && win && e.name !== 'NotAllowedError' && e.name !== 'AbortError' ? await api().shareAudioMode() : null;
+      if (!mode || !mode.startsWith('app:')) throw e;
+      logLine(`share: capturing just ${mode.slice(4)} failed (${e.name}: ${e.message}), sharing all sound instead`);
+      await api().selectShare({ sourceId, audio: true, all: true });
+      disp = await grab();
+    }
 
     if (!S.call) { // the call ended while the dialog was open
       for (const t of disp.getTracks()) t.stop();
@@ -800,16 +836,20 @@ async function startShare(sourceId) {
 
     const tracks = [video];
     const winAudio = disp.getAudioTracks()[0];
+    const winMode = winAudio ? await api().shareAudioMode() : null;
     if (winAudio) {
       // Older Windows can only capture everything, call included
-      if ((await api().shareAudioMode()) !== 'loopbackWithoutChrome') {
+      if (winMode === 'all+call') {
         toast('Heads-up: this version of Windows can\'t leave the call out of shared audio, so others may hear themselves. Windows 10 22H2 or newer fixes this.', true);
       }
+      winAudio.contentHint = 'music';
       tracks.push(winAudio);
     }
     if (linuxAudioTrack) tracks.push(linuxAudioTrack);
 
-    logLine(`sharing a screen: ${S.screenQuality} ${S.shareKind}, sound ${linuxAudioTrack ? (shareApp === '*' ? 'everything' : 'one app') : winAudio ? 'windows' : 'none'}`);
+    const sound = linuxAudioTrack ? (shareApp === '*' ? 'everything' : 'one app') : !winAudio ? 'none'
+      : winMode && winMode.startsWith('app:') ? `only ${winMode.slice(4)}` : winMode === 'all' ? 'everything (not the call)' : 'everything';
+    logLine(`sharing a screen: ${S.screenQuality} ${S.shareKind}, sound ${sound}`);
     S.screenStream = new MediaStream(tracks);
     video.onended = () => stopShare();
     for (const p of S.peers.values()) if (p.tracksAdded) p.addScreen(S.screenStream);
@@ -846,18 +886,19 @@ async function startLinuxAudio(app) {
     const s = await navigator.mediaDevices.getUserMedia({
       audio: { deviceId: { exact: dev.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 },
     });
-    // Captured 12 dB low (linux-audio.js): bring it back up and limit the peaks
+    // Captured 12 dB low (linux-audio.js): back to the app's own level exactly, with
+    // only peaks past full scale held down (peak-worklet.js)
     const ctx = audioCtx();
+    if (!peakLoaded) peakLoaded = ctx.audioWorklet.addModule('peak-worklet.js').catch((e) => { peakLoaded = null; throw e; });
+    await peakLoaded;
     const src = ctx.createMediaStreamSource(s);
-    const gain = ctx.createGain();
-    gain.gain.value = 3;
-    const lim = ctx.createDynamicsCompressor();
-    lim.threshold.value = -6; lim.knee.value = 0; lim.ratio.value = 20;
-    lim.attack.value = 0.002; lim.release.value = 0.15;
+    const peak = new AudioWorkletNode(ctx, 'choopa-peak', {
+      channelCount: 2, channelCountMode: 'explicit', outputChannelCount: [2], processorOptions: { gain: 1 / res.captureGain },
+    });
     const dest = ctx.createMediaStreamDestination();
     dest.channelCount = 2;
-    src.connect(gain).connect(lim).connect(dest);
-    shareChain = { s, src };
+    src.connect(peak).connect(dest);
+    shareChain = { s, src, peak };
     const t = dest.stream.getAudioTracks()[0];
     t.contentHint = 'music';
     return t;
@@ -867,11 +908,11 @@ async function startLinuxAudio(app) {
     return null;
   }
 }
-let shareChain = null;
+let shareChain = null, peakLoaded = null;
 async function stopLinuxAudio() {
   if (S.env.platform !== 'linux') return;
   if (shareChain) {
-    try { shareChain.src.disconnect(); } catch {}
+    try { shareChain.src.disconnect(); shareChain.peak.disconnect(); } catch {}
     for (const t of shareChain.s.getTracks()) t.stop();
     shareChain = null;
   }

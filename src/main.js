@@ -26,8 +26,10 @@ if (process.platform === 'linux') {
 // provider) shouldn't make the stream back off to a trickle, so the loss-based
 // slowdown only starts at 40% loss. The delay-based one, which catches a line that
 // is really full, stays as it is.
+// Sound is decoded in stereo: a share's sound is sent in stereo (app.js
+// withShareAudio), and WebRTC would otherwise fold it down to mono on arrival.
 app.commandLine.appendSwitch('force-fieldtrials',
-  'WebRTC-Bwe-LossBasedBweV2/Enabled:false/WebRTC-BweLossExperiment/Enabled-0.4,0.6,0/');
+  'WebRTC-Bwe-LossBasedBweV2/Enabled:false/WebRTC-BweLossExperiment/Enabled-0.4,0.6,0/WebRTC-Audio-OpusDecodeStereoByDefault/Enabled/');
 
 // Serve the UI from app://choopa/ so fetch() and AudioWorklets work (they don't on file://)
 protocol.registerSchemesAsPrivileged([
@@ -73,13 +75,67 @@ let server = null;
 let quitting = false;
 let sessionEnding = false;
 let prefs = { closeToTray: true };
-let pendingShare = null; // { sourceId, audio }
-let shareAudioMode = null; // how the last share's system audio was captured
-// Windows 10 22H2 (build 19045) and later can capture system audio without this
-// app's own sound, so people in the call don't hear themselves in a share.
-// Chromium calls this device "loopbackWithoutChrome"; Electron accepts it but
-// doesn't document it.
-const WIN_LOOPBACK_WITHOUT_SELF = process.platform === 'win32' && Number(os.release().split('.').pop()) >= 19045;
+let pendingShare = null; // { sourceId, audio, all }
+let shareAudioMode = null; // how the last share's sound was captured: 'app:<name>', 'all' or 'all+call'
+// Windows 10 22H2 (build 19045) and later can capture the sound of one app, or all
+// sound without this app's own (so people in the call don't hear themselves in a
+// share). Chromium calls these devices "applicationLoopback:<process id>" and
+// "loopbackWithoutChrome"; Electron passes them on but doesn't document them.
+const WIN_PROCESS_LOOPBACK = process.platform === 'win32' && Number(os.release().split('.').pop()) >= 19045;
+const POWERSHELL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+
+// Windows: which program each window in the share dialog belongs to, so sharing a
+// window shares only that program's sound (and its child processes': a browser
+// plays sound from one of those). Electron doesn't say, so a hidden PowerShell asks
+// Windows while the dialog is open. Store apps draw inside a frame window owned by
+// ApplicationFrameHost; the app itself owns the CoreWindow inside it.
+let windowApps = Promise.resolve(new Map()); // window handle -> { pid, name }
+function lookupWindowApps(ids) {
+  const hwnds = ids.map((id) => /^window:(-?\d+):/.exec(id)).filter(Boolean).map((m) => m[1]);
+  if (!WIN_PROCESS_LOOPBACK || !hwnds.length) return Promise.resolve(new Map());
+  const script = `Add-Type -Namespace Choopa -Name Win -MemberDefinition '
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, IntPtr title);'
+foreach ($h in @(${hwnds.join(',')})) {
+  $w = [IntPtr]$h
+  $c = [Choopa.Win]::FindWindowEx($w, [IntPtr]::Zero, 'Windows.UI.Core.CoreWindow', [IntPtr]::Zero)
+  if ($c -ne [IntPtr]::Zero) { $w = $c }
+  $p = [uint32]0
+  [void][Choopa.Win]::GetWindowThreadProcessId($w, [ref]$p)
+  $n = ''; try { $n = (Get-Process -Id $p -ErrorAction Stop).ProcessName } catch {}
+  "$h $p $n"
+}`;
+  return new Promise((resolve) => {
+    const map = new Map();
+    let out = '', ps;
+    try {
+      ps = spawn(POWERSHELL, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch (e) { console.warn('window lookup failed', e.message); return resolve(map); }
+    const timer = setTimeout(() => { try { ps.kill(); } catch {} }, 15000);
+    ps.stdout.on('data', (d) => { out += d; });
+    ps.on('error', (e) => { console.warn('window lookup failed', e.message); clearTimeout(timer); resolve(map); });
+    ps.on('close', () => {
+      clearTimeout(timer);
+      for (const line of out.split(/\r?\n/)) {
+        const m = /^(-?\d+) (\d+) ?(.*)$/.exec(line.trim());
+        if (m && Number(m[2]) > 0) map.set(m[1], { pid: Number(m[2]), name: m[3] || `process ${m[2]}` });
+      }
+      resolve(map);
+    });
+  });
+}
+// The program behind a window source, or null (then all sound but the call is shared)
+async function windowApp(sourceId) {
+  const hwnd = (/^window:(-?\d+):/.exec(sourceId) || [])[1];
+  if (!hwnd) return null;
+  let map = await Promise.race([windowApps, new Promise((r) => setTimeout(() => r(null), 15000))]);
+  if (map && !map.has(hwnd)) map = await lookupWindowApps([sourceId]); // not in the list the dialog showed
+  const a = map && map.get(hwnd);
+  // Not this app's own window (that would share the call back into the call), nor
+  // a Store app's bare frame (its CoreWindow wasn't found)
+  return a && a.pid !== process.pid && a.name !== 'ApplicationFrameHost' ? a : null;
+}
 const startHidden = process.argv.includes('--hidden');
 
 // One copy at a time: opening it again just shows the running one
@@ -178,16 +234,15 @@ function setupSession(ses) {
       if (!source) source = sources[0]; // Wayland portal: single source chosen by the system dialog
       if (!source) return callback({});
       const result = { video: source };
-      // System audio loopback is supported by Chromium on Windows.
+      // Windows: a window shares its program's sound, a screen all sound but the call.
       // On Linux we use our own PipeWire routing instead (see linux-audio.js).
-      if (choice && choice.audio && process.platform === 'win32') result.audio = WIN_LOOPBACK_WITHOUT_SELF ? 'loopbackWithoutChrome' : 'loopback';
-      try { callback(result); }
-      catch (e) {
-        if (result.audio !== 'loopbackWithoutChrome') throw e;
-        result.audio = 'loopback';
-        callback(result);
+      shareAudioMode = null;
+      if (choice && choice.audio && process.platform === 'win32') {
+        const own = !choice.all && WIN_PROCESS_LOOPBACK && await windowApp(source.id);
+        result.audio = own ? `applicationLoopback:${own.pid}` : WIN_PROCESS_LOOPBACK ? 'loopbackWithoutChrome' : 'loopback';
+        shareAudioMode = own ? `app:${own.name}` : WIN_PROCESS_LOOPBACK ? 'all' : 'all+call';
       }
-      shareAudioMode = result.audio || null;
+      callback(result);
     } catch (e) {
       console.error('display media handler failed', e);
       callback({});
@@ -397,7 +452,7 @@ function applyUpdate(restart) {
       const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
       const args = ['/S', '--updated', ...(restart ? ['--force-run'] : [])].map(q).join(',');
       const ps = `Wait-Process -Id ${process.pid} -Timeout 60 -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Start-Process -FilePath ${q(file)} -ArgumentList ${args}`;
-      spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      spawn(POWERSHELL,
         ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
         { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     } else {
@@ -459,6 +514,7 @@ ipcMain.handle('sources:list', async () => {
     thumbnailSize: { width: 320, height: 180 },
     fetchWindowIcons: false,
   });
+  if (process.platform === 'win32') windowApps = lookupWindowApps(sources.map((s) => s.id));
   return sources.map((s) => ({
     id: s.id,
     name: s.name,

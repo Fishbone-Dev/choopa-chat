@@ -1,14 +1,41 @@
 // Linux: sharing one app's sound moves only that app's streams into the share
 // sink (and ones it starts later), and puts them back afterwards. Doesn't touch the
 // default output. Players are started detached so they don't count as this app.
+// Also: the share's sound keeps the app's own level (captured 12 dB low, made up
+// exactly by peak-worklet.js, which only holds down what would go past full scale).
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 const { execFileSync } = require('child_process');
 const la = require('../src/linux-audio');
 
 let failed = 0;
 const check = (name, ok, d = '') => { if (!ok) failed++; console.log(`${ok ? '  ✓' : '  ✗'} ${name}${d ? `  (${d})` : ''}`); };
+
+// peak-worklet.js, run here on made-up sound (the capture's quarter level)
+{
+  let Peak;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/renderer/peak-worklet.js'), 'utf8'),
+    { sampleRate: 48000, AudioWorkletProcessor: class {}, registerProcessor: (_n, c) => { Peak = c; } });
+  const run = (sig) => {
+    const p = new Peak({ processorOptions: { gain: 4 } }), out = [];
+    for (let o = 0; o < sig.length; o += 128) {
+      const a = Float32Array.from(sig.slice(o, o + 128)), l = new Float32Array(128), r = new Float32Array(128);
+      p.process([[a, a]], [[l, r]]);
+      out.push(...l);
+    }
+    return out;
+  };
+  const N = 96000, D = 96; // 2 s; the worklet holds the sound back 2 ms
+  const quiet = Array.from({ length: N }, (_, i) => 0.05 * Math.sin(i * 0.031) + 0.008 * Math.sin(i * 0.4));
+  const q = run(quiet);
+  check('Shared sound below full scale keeps the app\'s own level exactly', q.slice(D).every((v, i) => v === Math.fround(quiet[i]) * 4));
+  const loud = Array.from({ length: N }, (_, i) => (i < 6000 ? 0.4 : 0.1) * Math.sin(i * 0.05)); // 60% past full scale, then normal
+  const l = run(loud), top = Math.max(...l.map(Math.abs));
+  check('…sound past full scale is held under it, not clipped', top <= Math.fround(0.97) && top > 0.9, top.toFixed(3));
+  check('…and the level is back to the app\'s own a moment later', l.slice(78000 + D).every((v, i) => v === Math.fround(loud[78000 + i]) * 4));
+}
 const pactl = (...a) => execFileSync('pactl', a, { encoding: 'utf8' }).trim();
 const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000)); // not blocking: the app's stream watcher needs the event loop
 const has = (cmd) => { try { execFileSync('which', [cmd], { stdio: 'ignore' }); return true; } catch { return false; } };
@@ -41,7 +68,10 @@ const homeSink = sinkName(streamsOf('pacat')[0].sink);
 const apps = (await la.apps()).map((a) => a.app);
 check('Apps making sound are listed', apps.includes('pacat') && apps.includes('pw-play'), apps.join(', '));
 
-check('Setup', la.setup().ok);
+const set = la.setup();
+check('Setup', set.ok);
+check('The share is captured 12 dB low, for the app to make up exactly', set.captureGain === 0.25 && /-12\.04 dB/.test(pactl('get-source-volume', 'choopa_share_src')),
+  pactl('get-source-volume', 'choopa_share_src').split('\n')[0]);
 check('Sharing paplay (its program is pacat)', la.activate('pacat').ok);
 check('…moves its sound into the share', await waitFor(() => streamsOf('pacat').every((x) => sinkName(x.sink) === 'choopa_share')));
 check('…and leaves the other app alone', streamsOf('pw-play').every((x) => sinkName(x.sink) !== 'choopa_share'));
