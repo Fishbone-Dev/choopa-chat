@@ -2,8 +2,6 @@
 # Run Choopa Chat's tests.
 #   tests/run.sh              all tests, side by side (~1-2 min)
 #   tests/run.sh call noise   just those (file names without .test.js)
-#   tests/run.sh linux-audio  not in the default run: it switches your real
-#                             default audio output for about a second
 #   LOSS=15 tests/run.sh share-quality   on a line that loses 15% of packets
 #   SQUEEZE=1 tests/run.sh share-quality on a line that is squeezed for a while
 #

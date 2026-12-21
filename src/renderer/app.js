@@ -107,7 +107,6 @@ const S = {
   muted: false,
   deafened: false,
   wasMutedBeforeDeafen: false,
-  sinkOverride: null, // Linux: pin call audio to the real speakers while sharing system audio
   focusId: null,
   chatOpen: store.get('chatOpen', true),
   navHidden: store.get('navHidden', false),
@@ -532,7 +531,6 @@ function idleAudioSoon() {
   }, 5000);
 }
 function currentSinkId() {
-  if (S.sinkOverride) return S.sinkOverride;
   return S.settings.outId === 'default' ? '' : S.settings.outId;
 }
 // All call audio goes through one AudioContext, so switching output = one setSinkId
@@ -847,7 +845,7 @@ async function startShare(sourceId) {
     }
     if (linuxAudioTrack) tracks.push(linuxAudioTrack);
 
-    const sound = linuxAudioTrack ? (shareApp === '*' ? 'everything' : 'one app') : !winAudio ? 'none'
+    const sound = linuxAudioTrack ? (shareApp === '*' ? 'everything (not the call)' : `only ${store.get('shareAppName', shareApp)}`) : !winAudio ? 'none'
       : winMode && winMode.startsWith('app:') ? `only ${winMode.slice(4)}` : winMode === 'all' ? 'everything (not the call)' : 'everything';
     logLine(`sharing a screen: ${S.screenQuality} ${S.shareKind}, sound ${sound}`);
     S.screenStream = new MediaStream(tracks);
@@ -867,16 +865,10 @@ async function startLinuxAudio(app) {
   const res = await api().linuxAudio.setup();
   if (!res.ok) { toast('System audio unavailable: ' + (res.error || 'unknown error'), true); return null; }
   try {
-    // 1. Sharing everything: pin our call audio to the real speakers so it doesn't get captured
-    if (!app && S.settings.outId === 'default') {
-      const outs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
-      const real = outs.find((d) => d.label === res.realOutputLabel);
-      if (real) { S.sinkOverride = real.deviceId; await applyCtxSink(); }
-      else console.warn('could not match real output device', res.realOutputLabel, outs.map((o) => o.label));
-    }
-    // 2. Point the picked app (or every other app) at the share sink
-    await api().linuxAudio.activate(app);
-    // 3. Capture the share sink
+    // 1. Link the picked app's sounds (or every app's but this one's) into the share sink
+    const on = await api().linuxAudio.activate(app);
+    if (!on.ok) throw new Error(on.error || 'could not share sound');
+    // 2. Capture the share sink
     let dev = null;
     for (let i = 0; i < 10 && !dev; i++) {
       dev = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === 'audioinput' && d.label === res.captureLabel);
@@ -917,7 +909,6 @@ async function stopLinuxAudio() {
     shareChain = null;
   }
   await api().linuxAudio.teardown();
-  if (S.sinkOverride) { S.sinkOverride = null; await applyCtxSink(); }
 }
 
 async function stopShare() {

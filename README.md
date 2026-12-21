@@ -126,8 +126,8 @@ The host's PC has to be on (Choopa Chat open or in the tray) for anyone to messa
   the host", which sends it to the host as an encrypted DM attachment.
 
 ## System audio when sharing
-- **Windows:** captures system audio without Choopa Chat's own sound (needs Windows 10 22H2 or newer). On older Windows the app shows a warning: others could then hear an echo of themselves.
-- **Linux (PipeWire):** the share dialog's **Sound** list shows the apps making sound right now. Pick one (say, Firefox) and only its sound is sent, including sounds it starts later; everything else stays private. "Everything (not the call)" sends all your sound except the call. You still hear it all as usual, and everything goes back to normal when sharing stops.
+- **Windows:** sharing a window sends only that program's sound; sharing a whole screen sends all your sound except Choopa Chat's own (both need Windows 10 22H2 or newer). On older Windows the app shows a warning: others could then hear an echo of themselves.
+- **Linux (PipeWire):** the share dialog's **Sound** list shows the apps making sound right now. Pick one (say, Firefox) and only its sound is sent, including sounds it starts later; everything else stays private. "Everything (not the call)" sends all your sound except the call. Nothing about your sound setup changes: you hear everything as usual, where you always do.
 
 ## Volume
 Each person in the call list has their own volume slider (0–200%; the amber part is boost) and a speaker button that mutes them just for you. A shared screen with audio has its own slider on the video.
